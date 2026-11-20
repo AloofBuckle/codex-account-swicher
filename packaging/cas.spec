@@ -1,8 +1,8 @@
 %global debug_package %{nil}
 
 Name:           cas
-Version:        0.1.38
-Release:        1%{?dist}
+Version:        0.1.43
+Release:        1
 Summary:        ChatGPT account switcher for Codex
 License:        Unlicense
 Source0:        cas
@@ -25,6 +25,32 @@ install -Dpm0644 %{SOURCE1} %{buildroot}%{_licensedir}/%{name}/LICENSE
 %license %{_licensedir}/%{name}/LICENSE
 
 %changelog
+* Fri Nov 20 2026 CAS Project <cas@localhost> - 0.1.43-1
+- Add GPT-6.2 Astra, GPT-6.2 Sol and GPT-6.1 Terra usage estimates
+- Separate per-model API and subscription context and service-tier pricing
+
+* Wed Nov 04 2026 CAS Project <cas@localhost> - 0.1.42-2
+- Publish a distribution-neutral RPM release without the Fedora dist tag
+
+* Tue Oct 20 2026 CAS Project <cas@localhost> - 0.1.42-1
+- Remove dimmed explanatory parentheses from detailed subscription/API Key headings
+
+* Tue Oct 20 2026 CAS Project <cas@localhost> - 0.1.41-1
+- Price explicit API-key /responses requests at API Standard reference rates
+- Default unknown historical authentication to Codex subscription reference pricing
+- Separate API Key and subscription usage and price totals in detailed display
+- Preserve compact summary layout and JSONL edit/compaction deduplication
+
+* Tue Oct 20 2026 CAS Project <cas@localhost> - 0.1.40-1
+- Exclude inherited quota snapshots from edited Codex history_base rollouts
+- Ignore context-compaction state snapshots without losing completed responses
+
+* Tue Oct 20 2026 CAS Project <cas@localhost> - 0.1.39-1
+- Keep automatic status refresh before account selection
+- Persist rotated OAuth credentials immediately, even when usage or model checks fail
+- Guard active auth against concurrent Codex account switches
+- Treat usage API HTTP 403 as unknown credential validity instead of revoked auth
+
 * Thu Oct 08 2026 CAS Project <cas@localhost> - 0.1.38-1
 - Accept --summary and --detailed as global flags before or after subcommands
 - Open the usual CAS main menu for cas --detailed and cas --summary

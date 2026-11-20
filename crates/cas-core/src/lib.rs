@@ -9,6 +9,7 @@ mod pricing;
 mod process;
 mod remote;
 mod usage;
+mod usage_auth;
 
 pub use error::{CasError, Result};
 pub use locale::ui_is_chinese;
@@ -20,11 +21,11 @@ pub use model::{
 };
 pub use paths::CasPaths;
 pub use pricing::{
-    ModelPriceSummary, ModelRate, PRICING_AS_OF, PricingSummary, ResponsePrice, UnpricedGroup,
-    rate_for_model,
+    ModelPriceSummary, ModelRate, PRICING_AS_OF, PricingModeSummary, PricingSummary, ResponsePrice,
+    LongContextRate, ServiceTierRates, TierRate, TokenMultipliers, UnpricedGroup, rate_for_model, rate_for_model_in_mode,
 };
 pub use remote::initialize_http_client;
 pub use usage::{
-    ModelUsage, SessionUsage, TierUsage, TokenCounts, UsageRecord, UsageReport, UsageSource,
-    UsageTimeRange, scan_codex_usage, scan_codex_usage_in_range,
+    ModelUsage, PricingMode, SessionUsage, TierUsage, TokenCounts, UsageRecord, UsageReport,
+    UsageSource, UsageTimeRange, scan_codex_usage, scan_codex_usage_in_range,
 };

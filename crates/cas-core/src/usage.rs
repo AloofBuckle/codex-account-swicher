@@ -3,10 +3,14 @@
 //! New rollouts persist one token_usage_record per completed response. Older
 //! rollouts report token_count snapshots; those are used only when the file has
 //! no per-response records, so the two formats are never added together.
+//! Edited threads can replay an inherited token_count in a history_base
+//! rollout, and context compaction can emit a non-billable token_count state
+//! snapshot. Neither represents an additional completed response.
 //! No message bodies are collected, no network requests are made, and Codex
 //! files are never written to.
 
 use crate::pricing::{PricingSummary, ResponsePrice, fill_report_prices};
+use crate::usage_auth::RequestAuthEvidence;
 use crate::{CasError, CasPaths, Result};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -56,7 +60,7 @@ impl TokenCounts {
             || self.cache_write_input_tokens != 0
     }
 
-    fn add_assign(&mut self, other: &Self) {
+    pub(crate) fn add_assign(&mut self, other: &Self) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.cached_input_tokens = self
             .cached_input_tokens
@@ -106,10 +110,22 @@ pub enum UsageSource {
     LegacyTokenCount,
 }
 
+/// Which reference rate table is used. Without explicit, matching API-key
+/// request evidence, a response defaults to the Codex subscription table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PricingMode {
+    #[default]
+    Subscription,
+    ApiKey,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct UsageRecord {
     pub source: UsageSource,
     pub model: String,
+    /// Pricing classification, not a claim about final provider billing.
+    pub pricing_mode: PricingMode,
     /// Requested routing tier from the latest persisted thread settings.
     /// `priority` is Codex Fast; this does NOT prove what tier the server used.
     /// None means the rollout has no unambiguous tier setting at this point.
@@ -154,7 +170,7 @@ pub struct SessionUsage {
     pub ignored_legacy_records: usize,
     /// Legacy usage with no matching per-response record in the same rollout.
     pub unmatched_legacy_records: usize,
-    /// Forked/resumed legacy files can contain inherited usage records.
+    /// Forked, reverted, or resumed files can contain inherited usage records.
     pub forked_or_parented: bool,
 }
 
@@ -283,6 +299,12 @@ pub fn scan_codex_usage_in_range(
         time_range: range.clone(),
         ..UsageReport::default()
     };
+    let request_auth = RequestAuthEvidence::read(&paths.codex_home).unwrap_or_else(|message| {
+        report.warn(format!(
+            "request authentication logs unavailable ({message}); using subscription rates unless other explicit evidence exists"
+        ));
+        RequestAuthEvidence::default()
+    });
     let mut files = Vec::new();
 
     for root in &roots {
@@ -393,6 +415,16 @@ pub fn scan_codex_usage_in_range(
             .as_deref()
             .unwrap_or_else(|| path.to_str().unwrap_or("unidentified-rollout"));
         for record in &mut session.records {
+            if let Some(turn) = record.turn_id.as_deref()
+                && request_auth.proves_api_key(
+                    thread,
+                    turn,
+                    &record.model,
+                    record.timestamp.as_deref(),
+                )
+            {
+                record.pricing_mode = PricingMode::ApiKey;
+            }
             record.tool_calls = record
                 .tool_call_ids
                 .iter()
@@ -588,6 +620,8 @@ fn parse_codex_file(path: &Path) -> Result<SessionUsage> {
     let mut source_signatures: HashMap<Option<String>, LegacySignature> = HashMap::new();
     let mut previous_signature: Option<LegacySignature> = None;
     let mut high_water: Option<TokenCounts> = None;
+    let mut has_history_base = false;
+    let mut awaiting_compaction_snapshot = false;
     let file_identity = path
         .file_name()
         .unwrap_or_default()
@@ -596,6 +630,7 @@ fn parse_codex_file(path: &Path) -> Result<SessionUsage> {
     let mut legacy_index = 0usize;
     let mut physical_line = 0usize;
     let mut pending_tool_calls: Vec<String> = Vec::new();
+    let mut current_turn_id: Option<String> = None;
 
     loop {
         line.clear();
@@ -625,6 +660,9 @@ fn parse_codex_file(path: &Path) -> Result<SessionUsage> {
                 b"\"token_count\"",
                 b"\"token_usage_record\"",
                 b"\"thread_settings_applied\"",
+                b"\"compacted\"",
+                b"\"task_started\"",
+                b"\"task_complete\"",
             ]
             .iter()
             .any(|needle| line.windows(needle.len()).any(|window| window == *needle))
@@ -681,7 +719,32 @@ fn parse_codex_file(path: &Path) -> Result<SessionUsage> {
                     payload.get("forked_from_id").is_some_and(|v| !v.is_null())
                         || payload
                             .get("parent_thread_id")
-                            .is_some_and(|v| !v.is_null());
+                            .is_some_and(|v| !v.is_null())
+                        || payload.get("history_base").is_some_and(Value::is_object);
+                // thread/revert retains the original thread ID, but starts a
+                // new rollout with a history_base pointing at prior events.
+                has_history_base = payload.get("history_base").is_some_and(Value::is_object);
+            }
+            Some("compacted") => {
+                // The subsequent token_count reports the compacted context
+                // state (sometimes zero input/output plus a nonzero context
+                // size), not an additional billable model response.
+                // The actual compaction response has its own preceding
+                // token_usage_record in current Codex rollouts.
+                awaiting_compaction_snapshot = true;
+            }
+            Some("event_msg")
+                if payload.get("type").and_then(Value::as_str) == Some("task_started") =>
+            {
+                current_turn_id = payload
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+            Some("event_msg")
+                if payload.get("type").and_then(Value::as_str) == Some("task_complete") =>
+            {
+                current_turn_id = None;
             }
             Some("turn_context") => {
                 if let Some(model) = payload.get("model").and_then(Value::as_str) {
@@ -709,6 +772,9 @@ fn parse_codex_file(path: &Path) -> Result<SessionUsage> {
                     .map(normalize_requested_tier);
             }
             Some("token_usage_record") => {
+                // A genuinely new response supersedes any pending state-only
+                // snapshot after a compaction.
+                awaiting_compaction_snapshot = false;
                 // A tool invocation belongs to the model response that
                 // emitted it. Codex persists the tool-call response_item
                 // before the corresponding token_usage_record.
@@ -738,6 +804,7 @@ fn parse_codex_file(path: &Path) -> Result<SessionUsage> {
                     modern.push(UsageRecord {
                         source: UsageSource::TokenUsageRecord,
                         model: current_model.clone(),
+                        pricing_mode: PricingMode::Subscription,
                         requested_service_tier: current_requested_service_tier.clone(),
                         timestamp,
                         response_id,
@@ -789,6 +856,21 @@ fn parse_codex_file(path: &Path) -> Result<SessionUsage> {
                 if snapshot.total.is_none() && snapshot.last.is_none() {
                     continue;
                 }
+                let after_compaction = std::mem::take(&mut awaiting_compaction_snapshot);
+                // A context summary may report total_tokens as its context
+                // size while all billable counters are zero. This is not a
+                // new request, even when its cumulative total is nonzero.
+                // Do not suppress a subsequent genuine nonzero legacy
+                // response if the expected compaction snapshot is absent.
+                let context_state_only = snapshot.last.as_ref().is_some_and(|last| {
+                    !last.tokens.has_usage()
+                        && (after_compaction || last.reported_total.is_some_and(|n| n > 0))
+                });
+                let reverted_quota_replay = has_history_base
+                    && payload
+                        .pointer("/rate_limits/rate_limit_reached_type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|reason| !reason.is_empty());
                 let source = payload
                     .pointer("/rate_limits/limit_id")
                     .and_then(Value::as_str)
@@ -838,15 +920,26 @@ fn parse_codex_file(path: &Path) -> Result<SessionUsage> {
                         .get_or_insert_with(TokenCounts::default)
                         .update_high_water(&total.tokens);
                 }
+                if context_state_only || reverted_quota_replay {
+                    // A reverted thread may fail immediately (for example,
+                    // due to exhausted ChatGPT quota). Its first token_count
+                    // then repeats the last successful response from the
+                    // history_base, even if the new rollout has NO response
+                    // of its own. Remember the cumulative baseline, but do
+                    // not count that inherited response again. Likewise,
+                    // compaction snapshots are bookkeeping, not requests.
+                    continue;
+                }
                 if let Some(tokens) = delta.filter(TokenCounts::has_usage) {
                     legacy_index += 1;
                     legacy.push(UsageRecord {
                         source: UsageSource::LegacyTokenCount,
                         model: current_model.clone(),
+                        pricing_mode: PricingMode::Subscription,
                         requested_service_tier: current_requested_service_tier.clone(),
                         timestamp,
                         response_id: None,
-                        turn_id: None,
+                        turn_id: current_turn_id.clone(),
                         request_context_tokens,
                         cache_write_count_reported,
                         tokens,
@@ -1059,6 +1152,238 @@ mod tests {
     }
 
     #[test]
+    fn edited_thread_quota_failure_does_not_rebill_parent_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(&dir);
+        let parent = paths
+            .codex_home
+            .join("archived_sessions/rollout-original.jsonl");
+        let reverted = paths
+            .codex_home
+            .join("archived_sessions/rollout-original_reverted.jsonl");
+        let usage = (269_085, 268_160, 625);
+        write_lines(
+            &parent,
+            &[
+                meta("thread-1"),
+                model("gpt-6.1-sol"),
+                modern("original-response", usage.0, usage.1, usage.2),
+                legacy(usage, usage, "codex"),
+            ],
+        );
+        write_lines(
+            &reverted,
+            &[
+                json!({"type":"session_meta","payload":{
+                    "id":"thread-1","session_id":"thread-1",
+                    "history_base":{"thread_id":"thread-1",
+                        "end_ordinal_exclusive":2087,"end_byte_offset":8146350}
+                }}),
+                settings("gpt-6-luna", Some("default")),
+                json!({"type":"event_msg","payload":{"type":"task_started"}}),
+                json!({"type":"event_msg","payload":{
+                    "type":"token_count",
+                    "rate_limits":{
+                        "limit_id":"codex","plan_type":null,
+                        "rate_limit_reached_type":"workspace_member_credits_depleted"
+                    },
+                    "info":{
+                        "last_token_usage":{"input_tokens":usage.0,
+                            "cached_input_tokens":usage.1,"output_tokens":usage.2},
+                        "total_token_usage":{"input_tokens":usage.0,
+                            "cached_input_tokens":usage.1,"output_tokens":usage.2}
+                    }
+                }}),
+                json!({"type":"event_msg","payload":{
+                    "type":"task_complete","error":{
+                        "message":"workspace out of credits"
+                    }
+                }}),
+            ],
+        );
+
+        // Even when the original rollout is outside the explicitly selected
+        // scan root, a failed revert must not invent a GPT-6 Luna response.
+        let child_only = scan_codex_usage(&paths, Some(&reverted)).unwrap();
+        assert_eq!(child_only.files_scanned, 1);
+        assert_eq!(child_only.responses, 0);
+        assert_eq!(child_only.pricing.standard_usd, "0");
+        assert!(child_only.sessions[0].forked_or_parented);
+
+        let together = scan_codex_usage(&paths, None).unwrap();
+        assert_eq!(together.files_scanned, 2);
+        assert_eq!(together.responses, 1);
+        assert_eq!(together.totals.input_tokens, usage.0);
+        assert_eq!(together.totals.cached_input_tokens, usage.1);
+        assert_eq!(together.totals.output_tokens, usage.2);
+        assert_eq!(together.models[0].model, "gpt-6.1-sol");
+        assert_eq!(together.pricing.priced_responses, 1);
+        assert_eq!(together.warning_count, 0);
+    }
+
+    #[test]
+    fn edited_thread_counts_new_legacy_and_modern_responses_after_failed_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("edited.jsonl");
+        write_lines(
+            &file,
+            &[
+                json!({"type":"session_meta","payload":{
+                    "id":"thread-1",
+                    "history_base":{"thread_id":"thread-1",
+                        "end_ordinal_exclusive":5,"end_byte_offset":500}
+                }}),
+                model("gpt-6-luna"),
+                json!({"type":"event_msg","payload":{
+                    "type":"token_count",
+                    "rate_limits":{"rate_limit_reached_type":"workspace_member_credits_depleted"},
+                    "info":{
+                        "last_token_usage":{"input_tokens":1_000,
+                            "cached_input_tokens":700,"output_tokens":50},
+                        "total_token_usage":{"input_tokens":1_000,
+                            "cached_input_tokens":700,"output_tokens":50}
+                    }
+                }}),
+                // The next turn genuinely succeeds, so the new delta is
+                // chargeable even in a rollout with a history_base.
+                legacy((1_200, 750, 80), (200, 50, 30), "codex"),
+            ],
+        );
+        let report = scan_codex_usage(&paths(&dir), Some(&file)).unwrap();
+        assert_eq!(report.responses, 1);
+        assert_eq!(report.totals.input_tokens, 200);
+        assert_eq!(report.totals.output_tokens, 30);
+        assert_eq!(
+            report.sessions[0].records[0].source,
+            UsageSource::LegacyTokenCount
+        );
+
+        // Current-format requests are still counted normally after revert.
+        let modern_file = dir.path().join("edited-modern.jsonl");
+        write_lines(
+            &modern_file,
+            &[
+                json!({"type":"session_meta","payload":{
+                    "id":"thread-1",
+                    "history_base":{"thread_id":"thread-1",
+                        "end_ordinal_exclusive":5,"end_byte_offset":500}
+                }}),
+                model("gpt-6.1-sol"),
+                modern("new-response-after-revert", 340, 90, 20),
+            ],
+        );
+        let report = scan_codex_usage(&paths(&dir), Some(&modern_file)).unwrap();
+        assert_eq!(report.responses, 1);
+        assert_eq!(report.totals.input_tokens, 340);
+        assert_eq!(
+            report.sessions[0].records[0].source,
+            UsageSource::TokenUsageRecord
+        );
+    }
+
+    #[test]
+    fn edited_thread_does_not_discard_successful_legacy_only_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edited-with-success.jsonl");
+        write_lines(
+            &path,
+            &[
+                json!({"type":"session_meta","payload":{
+                    "id":"thread-1",
+                    "history_base":{"thread_id":"thread-1",
+                        "end_ordinal_exclusive":5,"end_byte_offset":500}
+                }}),
+                model("gpt-5"),
+                legacy((300, 80, 30), (300, 80, 30), "codex"),
+            ],
+        );
+        let report = scan_codex_usage(&paths(&dir), Some(&path)).unwrap();
+        assert_eq!(report.responses, 1);
+        assert_eq!(report.totals.input_tokens, 300);
+        assert_eq!(report.totals.output_tokens, 30);
+    }
+
+    #[test]
+    fn compaction_context_snapshot_is_not_a_billable_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("compacted.jsonl");
+        write_lines(
+            &path,
+            &[
+                model("gpt-6.1-sol"),
+                json!({"type":"compacted","payload":{
+                    "latest_token_usage_record":{
+                        "response_id":"last-response-before-compaction",
+                        "usage":{"input_tokens":500,"cached_input_tokens":300,
+                            "output_tokens":70}
+                    },
+                    "compaction_response_id":"different-compaction-id"
+                }}),
+                json!({"type":"event_msg","payload":{
+                    "type":"token_count",
+                    "info":{
+                        "total_token_usage":{"input_tokens":8_000,
+                            "cached_input_tokens":6_000,"output_tokens":500},
+                        "last_token_usage":{"input_tokens":0,
+                            "cached_input_tokens":0,"output_tokens":0,
+                            "total_tokens":1_300}
+                    }
+                }}),
+                // The next successful old-format response is still billable.
+                legacy((8_200, 6_050, 530), (200, 50, 30), "codex"),
+            ],
+        );
+        let report = scan_codex_usage(&paths(&dir), Some(&path)).unwrap();
+        assert_eq!(report.responses, 1);
+        assert_eq!(report.totals.input_tokens, 200);
+        assert_eq!(report.totals.cached_input_tokens, 50);
+        assert_eq!(report.totals.output_tokens, 30);
+        assert_eq!(report.pricing.priced_responses, 1);
+    }
+
+    #[test]
+    fn compaction_reuses_the_existing_modern_response_without_double_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("compacted-modern.jsonl");
+        write_lines(
+            &file,
+            &[
+                model("gpt-6.1-sol"),
+                modern("before-compaction", 555_282, 552_064, 5_363),
+                json!({"type":"compacted","payload":{
+                    "compaction_response_id":"distinct-from-original",
+                    "latest_token_usage_record":{
+                        "thread_id":"thread-1", "response_id":"before-compaction",
+                        "usage":{"input_tokens":555_282,
+                            "cached_input_tokens":552_064,"output_tokens":5_363}
+                    }
+                }}),
+                json!({"type":"event_msg","payload":{
+                    "type":"token_count",
+                    "rate_limits":{"plan_type":"team"},
+                    "info":{
+                        "total_token_usage":{"input_tokens":555_282,
+                            "cached_input_tokens":552_064,"output_tokens":5_363},
+                        "last_token_usage":{"input_tokens":0,
+                            "cached_input_tokens":0,"output_tokens":0,
+                            "total_tokens":27_922}
+                    }
+                }}),
+                modern("after-compaction", 24_302, 0, 413),
+            ],
+        );
+        let report = scan_codex_usage(&paths(&dir), Some(&file)).unwrap();
+        assert_eq!(report.responses, 2);
+        assert_eq!(report.totals.input_tokens, 555_282 + 24_302);
+        assert_eq!(report.totals.cached_input_tokens, 552_064);
+        assert_eq!(report.totals.output_tokens, 5_363 + 413);
+        assert_eq!(report.sessions[0].records[0].model, "gpt-6.1-sol");
+        assert_eq!(report.sessions[0].records[1].tokens.cached_input_tokens, 0);
+        assert_eq!(report.ignored_legacy_records, 0);
+        assert_eq!(report.pricing.priced_responses, 2);
+    }
+
+    #[test]
     fn tool_averages_count_calls_not_outputs_and_ignore_orphan_calls() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("tools.jsonl");
@@ -1189,7 +1514,7 @@ mod tests {
         assert_eq!(report.totals.new_input_tokens(), 1_300);
         assert_eq!(report.totals.fresh_input_tokens(), 1_000);
         assert_eq!(report.pricing.priced_responses, 2);
-        assert_eq!(report.pricing.cache_write_premium_usd, "0.00015");
+        assert_eq!(report.pricing.cache_write_premium_usd, "0");
         let first = report
             .models
             .iter()
@@ -1210,7 +1535,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_write_counter_is_unpriced_but_explicit_zero_is_priced() {
+    fn codex_write_counter_is_not_required_for_reference_price() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("cache-write-missing.jsonl");
         write_lines(
@@ -1231,14 +1556,10 @@ mod tests {
         );
         let report = scan_codex_usage(&paths(&dir), Some(&file)).unwrap();
         assert_eq!(report.responses, 2);
-        assert_eq!(report.pricing.priced_responses, 1);
-        assert_eq!(report.pricing.unpriced_responses, 1);
-        assert_eq!(
-            report.pricing.unpriced[0].reason,
-            "missing_cache_write_counter"
-        );
+        assert_eq!(report.pricing.priced_responses, 2);
+        assert_eq!(report.pricing.unpriced_responses, 0);
         assert!(!report.sessions[0].records[0].cache_write_count_reported);
-        assert!(report.sessions[0].records[0].price.is_none());
+        assert!(report.sessions[0].records[0].price.is_some());
         assert!(report.sessions[0].records[1].cache_write_count_reported);
         assert!(report.sessions[0].records[1].price.is_some());
     }

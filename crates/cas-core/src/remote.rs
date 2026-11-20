@@ -19,6 +19,7 @@ const DEFAULT_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const DEFAULT_MODELS_URL: &str = "https://chatgpt.com/backend-api/codex/models";
 const DEFAULT_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 const TEST_MODEL: &str = "gpt-6-luna";
+const USER_AGENT: &str = "curl/8.18.0";
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const REFRESH_AFTER: Duration = Duration::from_secs(8 * 24 * 60 * 60);
 const REFRESH_EARLY: i64 = 5 * 60;
@@ -36,7 +37,6 @@ pub(crate) struct AccountProbe {
     pub five_hour: Option<UsageWindow>,
     pub long_window: Option<UsageWindow>,
     pub error: Option<String>,
-    pub auth_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Debug)]
@@ -45,7 +45,6 @@ pub(crate) struct AccountTestProbe {
     pub response: Option<String>,
     pub error: Option<String>,
     pub request_headers: Vec<(String, String)>,
-    pub auth_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,8 +55,27 @@ struct Credentials {
     account_id: Option<String>,
 }
 
-pub(crate) fn probe_account(auth_bytes: &[u8]) -> Result<AccountProbe> {
+pub(crate) fn probe_account(
+    auth_bytes: &[u8],
+    on_refresh: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<AccountProbe> {
     let client = http_client()?;
+    probe_account_with_endpoints(
+        client,
+        auth_bytes,
+        on_refresh,
+        &auth_base_url(),
+        &usage_url(),
+    )
+}
+
+fn probe_account_with_endpoints(
+    client: &Client,
+    auth_bytes: &[u8],
+    on_refresh: &mut dyn FnMut(&[u8]) -> Result<()>,
+    auth_base: &str,
+    usage_endpoint: &str,
+) -> Result<AccountProbe> {
     let original_identity = validate_auth(auth_bytes)?;
     let mut current_bytes = auth_bytes.to_vec();
     let mut credentials = parse_credentials(&current_bytes)?;
@@ -66,25 +84,39 @@ pub(crate) fn probe_account(auth_bytes: &[u8]) -> Result<AccountProbe> {
     if should_refresh(&current_bytes, &credentials.access_token)
         && credentials.refresh_token.is_some()
     {
-        current_bytes = refresh_auth(client, &credentials)?;
+        current_bytes = refresh_auth(client, &credentials, auth_base)?;
         ensure_same_identity(&original_identity, &current_bytes)?;
-        credentials = parse_credentials(&current_bytes)?;
+        let updated_credentials = parse_credentials(&current_bytes)?;
+        // Persist a rotated refresh token before any subsequent HTTP request:
+        // the usage endpoint can fail even after OAuth has succeeded.
+        on_refresh(&current_bytes)?;
+        credentials = updated_credentials;
         refreshed = true;
     }
 
-    let mut response = usage_request(client, &credentials)?;
+    let mut response = match usage_request(client, &credentials, usage_endpoint) {
+        Ok(response) => response,
+        Err(error) => {
+            return Ok(unavailable_probe(error.to_string()));
+        }
+    };
     if response.status() == StatusCode::UNAUTHORIZED && !refreshed {
         if credentials.refresh_token.is_none() {
             return Ok(invalid_probe(
                 "usage API rejected the credential and no refresh token is available",
-                None,
             ));
         }
-        current_bytes = refresh_auth(client, &credentials)?;
+        current_bytes = refresh_auth(client, &credentials, auth_base)?;
         ensure_same_identity(&original_identity, &current_bytes)?;
-        credentials = parse_credentials(&current_bytes)?;
-        refreshed = true;
-        response = usage_request(client, &credentials)?;
+        let updated_credentials = parse_credentials(&current_bytes)?;
+        on_refresh(&current_bytes)?;
+        credentials = updated_credentials;
+        response = match usage_request(client, &credentials, usage_endpoint) {
+            Ok(response) => response,
+            Err(error) => {
+                return Ok(unavailable_probe(error.to_string()));
+            }
+        };
     }
 
     if !response.status().is_success() {
@@ -92,7 +124,9 @@ pub(crate) fn probe_account(auth_bytes: &[u8]) -> Result<AccountProbe> {
         let detail = response_detail(response);
         let message = format!("usage API returned HTTP {status}{detail}");
         return Ok(AccountProbe {
-            valid: if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            // A 403 from the usage service does not prove that OAuth credentials
+            // are invalid; it can also indicate missing account permissions.
+            valid: if status == StatusCode::UNAUTHORIZED {
                 Some(false)
             } else {
                 None
@@ -101,11 +135,17 @@ pub(crate) fn probe_account(auth_bytes: &[u8]) -> Result<AccountProbe> {
             five_hour: None,
             long_window: None,
             error: Some(message),
-            auth_bytes: refreshed.then_some(current_bytes),
         });
     }
 
-    let payload: Value = response.json()?;
+    let payload: Value = match response.json() {
+        Ok(payload) => payload,
+        Err(error) => {
+            return Ok(unavailable_probe(format!(
+                "usage API response could not be decoded: {error}"
+            )));
+        }
+    };
     let plan_type = payload
         .get("plan_type")
         .or_else(|| payload.get("planType"))
@@ -119,12 +159,15 @@ pub(crate) fn probe_account(auth_bytes: &[u8]) -> Result<AccountProbe> {
         five_hour,
         long_window,
         error: None,
-        auth_bytes: refreshed.then_some(current_bytes),
     })
 }
 
-pub(crate) fn test_account_streaming(auth_bytes: &[u8]) -> Result<AccountTestProbe> {
+pub(crate) fn test_account_streaming(
+    auth_bytes: &[u8],
+    on_refresh: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<AccountTestProbe> {
     let client = http_client()?;
+    let auth_base = auth_base_url();
     let original_identity = validate_auth(auth_bytes)?;
     let mut current_bytes = auth_bytes.to_vec();
     let mut credentials = parse_credentials(&current_bytes)?;
@@ -133,9 +176,11 @@ pub(crate) fn test_account_streaming(auth_bytes: &[u8]) -> Result<AccountTestPro
     if should_refresh(&current_bytes, &credentials.access_token)
         && credentials.refresh_token.is_some()
     {
-        current_bytes = refresh_auth(client, &credentials)?;
+        current_bytes = refresh_auth(client, &credentials, &auth_base)?;
         ensure_same_identity(&original_identity, &current_bytes)?;
-        credentials = parse_credentials(&current_bytes)?;
+        let updated_credentials = parse_credentials(&current_bytes)?;
+        on_refresh(&current_bytes)?;
+        credentials = updated_credentials;
         refreshed = true;
     }
 
@@ -146,10 +191,11 @@ pub(crate) fn test_account_streaming(auth_bytes: &[u8]) -> Result<AccountTestPro
         && !refreshed
         && credentials.refresh_token.is_some()
     {
-        current_bytes = refresh_auth(client, &credentials)?;
+        current_bytes = refresh_auth(client, &credentials, &auth_base)?;
         ensure_same_identity(&original_identity, &current_bytes)?;
-        credentials = parse_credentials(&current_bytes)?;
-        refreshed = true;
+        let updated_credentials = parse_credentials(&current_bytes)?;
+        on_refresh(&current_bytes)?;
+        credentials = updated_credentials;
         effort = lowest_luna_effort(client, &credentials).unwrap_or_else(|| "low".into());
         attempt = send_luna_hello(client, &credentials, &effort);
     }
@@ -159,7 +205,6 @@ pub(crate) fn test_account_streaming(auth_bytes: &[u8]) -> Result<AccountTestPro
         response: attempt.response,
         error: attempt.error,
         request_headers: attempt.request_headers,
-        auth_bytes: refreshed.then_some(current_bytes),
     })
 }
 
@@ -245,7 +290,7 @@ fn send_luna_hello(client: &Client, credentials: &Credentials, effort: &str) -> 
         .bearer_auth(&credentials.access_token)
         .header("Accept", "text/event-stream")
         .header("originator", "codex_cli_rs")
-        .header("User-Agent", concat!("cas/", env!("CARGO_PKG_VERSION")))
+        .header("User-Agent", USER_AGENT)
         .json(&body);
     if let Some(account_id) = credentials.account_id.as_deref() {
         builder = builder.header("ChatGPT-Account-ID", account_id);
@@ -765,7 +810,7 @@ fn build_http_client() -> Result<Client> {
     Ok(Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
-        .user_agent(concat!("cas/", env!("CARGO_PKG_VERSION")))
+        .user_agent(USER_AGENT)
         .build()?)
 }
 
@@ -879,12 +924,12 @@ fn jwt_expiration(token: &str) -> Option<i64> {
         .as_i64()
 }
 
-fn refresh_auth(client: &Client, credentials: &Credentials) -> Result<Vec<u8>> {
+fn refresh_auth(client: &Client, credentials: &Credentials, auth_base: &str) -> Result<Vec<u8>> {
     let refresh_token = credentials.refresh_token.as_deref().ok_or_else(|| {
         CasError::InvalidAuth("credential does not contain a refresh token".into())
     })?;
     let response = client
-        .post(format!("{}/oauth/token", auth_base_url()))
+        .post(format!("{auth_base}/oauth/token"))
         .form(&[
             ("client_id", oauth_client_id().as_str()),
             ("grant_type", "refresh_token"),
@@ -895,6 +940,15 @@ fn refresh_auth(client: &Client, credentials: &Credentials) -> Result<Vec<u8>> {
         return Err(remote_response_error("token refresh", response));
     }
     let refreshed: Value = response.json()?;
+    if !refreshed
+        .get("access_token")
+        .and_then(Value::as_str)
+        .is_some_and(|token| !token.trim().is_empty())
+    {
+        return Err(CasError::Remote(
+            "token refresh response did not contain a valid access_token".into(),
+        ));
+    }
     let mut root = credentials.root.clone();
     let tokens = root
         .get_mut("tokens")
@@ -916,9 +970,9 @@ fn refresh_auth(client: &Client, credentials: &Credentials) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec_pretty(&root)?)
 }
 
-fn usage_request(client: &Client, credentials: &Credentials) -> Result<Response> {
+fn usage_request(client: &Client, credentials: &Credentials, url: &str) -> Result<Response> {
     let mut request = client
-        .get(usage_url())
+        .get(url)
         .bearer_auth(&credentials.access_token)
         .header("Accept", "application/json");
     if let Some(account_id) = credentials.account_id.as_deref() {
@@ -1070,20 +1124,121 @@ fn remote_response_error(operation: &str, response: Response) -> CasError {
     CasError::Remote(format!("{operation} returned HTTP {status}{detail}"))
 }
 
-fn invalid_probe(message: &str, auth_bytes: Option<Vec<u8>>) -> AccountProbe {
+fn invalid_probe(message: &str) -> AccountProbe {
     AccountProbe {
         valid: Some(false),
         plan_type: None,
         five_hour: None,
         long_window: None,
         error: Some(message.into()),
-        auth_bytes,
+    }
+}
+
+fn unavailable_probe(message: String) -> AccountProbe {
+    AccountProbe {
+        valid: None,
+        plan_type: None,
+        five_hour: None,
+        long_window: None,
+        error: Some(message),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn rotated_refresh_token_is_persisted_before_followup_usage_request() {
+        for refresh_on_unauthorized in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let persisted = Arc::new(AtomicBool::new(false));
+            let persisted_on_server = persisted.clone();
+            let server = thread::spawn(move || {
+                let steps = if refresh_on_unauthorized {
+                    vec![
+                        ("GET /usage", 401),
+                        ("POST /oauth/token", 200),
+                        ("GET /usage", 403),
+                    ]
+                } else {
+                    vec![("POST /oauth/token", 200), ("GET /usage", 403)]
+                };
+                for (request_prefix, status) in steps {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(4)))
+                        .unwrap();
+                    let mut buffer = [0_u8; 4096];
+                    let count = stream.read(&mut buffer).unwrap();
+                    let request = String::from_utf8_lossy(&buffer[..count]);
+                    assert!(
+                        request.starts_with(request_prefix),
+                        "{request_prefix} expected"
+                    );
+                    if status == 403 {
+                        assert!(
+                            persisted_on_server.load(Ordering::SeqCst),
+                            "rotated auth must be saved before checking usage again"
+                        );
+                    }
+                    let body = if status == 200 {
+                        r#"{"access_token":"new-access","refresh_token":"new-refresh"}"#
+                    } else {
+                        r#"{"error":"test failure"}"#
+                    };
+                    let reason = if status == 200 { "OK" } else { "Forbidden" };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
+                }
+            });
+
+            let last_refresh = if refresh_on_unauthorized {
+                "2099-01-01T00:00:00Z"
+            } else {
+                "2020-01-01T00:00:00Z"
+            };
+            let auth = serde_json::to_vec(&json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "id_token": {"email": "sample@example.com"},
+                    "account_id": "test-workspace",
+                    "access_token": "old-access",
+                    "refresh_token": "old-refresh",
+                },
+                "last_refresh": last_refresh,
+            }))
+            .unwrap();
+            let client = Client::builder()
+                .timeout(Duration::from_secs(4))
+                .build()
+                .unwrap();
+            let mut on_refresh = |bytes: &[u8]| {
+                let updated: Value = serde_json::from_slice(bytes)?;
+                assert_eq!(updated["tokens"]["access_token"], "new-access");
+                assert_eq!(updated["tokens"]["refresh_token"], "new-refresh");
+                persisted.store(true, Ordering::SeqCst);
+                Ok(())
+            };
+            let probe = probe_account_with_endpoints(
+                &client,
+                &auth,
+                &mut on_refresh,
+                &base,
+                &format!("{base}/usage"),
+            )
+            .unwrap();
+            assert_eq!(probe.valid, None);
+            assert!(persisted.load(Ordering::SeqCst));
+            server.join().unwrap();
+        }
+    }
 
     #[test]
     fn parses_windows_by_duration_not_position() {

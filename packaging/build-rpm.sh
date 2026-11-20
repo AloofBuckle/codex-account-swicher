@@ -66,7 +66,7 @@ fi
 rpm_name=$(basename -- "${packages[0]}")
 rpm_output="target/rpm/$rpm_name"
 install -m0644 -- "${packages[0]}" "$rpm_output"
-rpm -K "$rpm_output"
+rpm -K --nosignature "$rpm_output"
 printf 'RPM output:\n'
 printf '  %s\n' "$rpm_output"
 

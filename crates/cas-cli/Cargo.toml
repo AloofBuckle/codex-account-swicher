@@ -18,4 +18,5 @@ webbrowser.workspace = true
 unicode-width.workspace = true
 
 [dev-dependencies]
+rusqlite.workspace = true
 tempfile.workspace = true

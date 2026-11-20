@@ -5,8 +5,8 @@ use crate::auth::{
 use crate::fsutil::{atomic_write, atomic_write_json};
 use crate::process::{ensure_no_codex_processes, terminate_all_codex};
 use crate::remote::{
-    begin_browser_login, begin_device_login, complete_browser_login, complete_device_login,
-    probe_account, test_account_streaming,
+    AccountProbe, begin_browser_login, begin_device_login, complete_browser_login,
+    complete_device_login, probe_account, test_account_streaming,
 };
 use crate::{
     AccountChoice, AccountRecord, AccountStatus, AccountStatusSnapshot, AccountTestResult,
@@ -389,20 +389,9 @@ impl Cas {
                 .collect::<Result<Vec<_>>>()
         })?;
 
-        let mut results = Vec::with_capacity(worker_results.len());
-        for (result, refreshed, sync_active) in worker_results {
-            if let Some(bytes) = refreshed {
-                let saved_path = self.paths.account_auth_path(&result.account.id);
-                atomic_write(&saved_path, &bytes)?;
-                verify_bytes(&saved_path, &bytes)?;
-                if sync_active {
-                    atomic_write(&self.paths.codex_auth_path, &bytes)?;
-                    verify_bytes(&self.paths.codex_auth_path, &bytes)?;
-                }
-            }
-            results.push(result);
-        }
-        Ok(results)
+        // Workers persist each rotated OAuth token as soon as refresh succeeds,
+        // rather than waiting for every account's (possibly slow) model test.
+        Ok(worker_results)
     }
 
     pub fn begin_device_login(&self) -> Result<DeviceLogin> {
@@ -1087,6 +1076,24 @@ impl Cas {
         active_bytes: Option<&[u8]>,
         sync_active_back: bool,
     ) -> Result<AccountStatusSnapshot> {
+        self.refresh_saved_account_status_with(
+            account,
+            active_bytes,
+            sync_active_back,
+            probe_account,
+        )
+    }
+
+    fn refresh_saved_account_status_with<F>(
+        &self,
+        account: &AccountRecord,
+        active_bytes: Option<&[u8]>,
+        sync_active_back: bool,
+        probe: F,
+    ) -> Result<AccountStatusSnapshot>
+    where
+        F: FnOnce(&[u8], &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<AccountProbe>,
+    {
         let checked_at = chrono::Utc::now().timestamp();
         let saved_path = self.paths.account_auth_path(&account.id);
         if !saved_path.exists() && active_bytes.is_none() {
@@ -1137,7 +1144,10 @@ impl Cas {
         }
         atomic_write(&saved_path, &saved_bytes)?;
         verify_bytes(&saved_path, &saved_bytes)?;
-        let probe = match probe_account(&saved_bytes) {
+        let mut save_rotation = |refreshed: &[u8]| {
+            self.persist_rotated_auth(account, &saved_bytes, refreshed, sync_active_back)
+        };
+        let probe = match probe(&saved_bytes, &mut save_rotation) {
             Ok(probe) => probe,
             Err(error) => {
                 return Ok(AccountStatusSnapshot {
@@ -1151,38 +1161,6 @@ impl Cas {
             }
         };
 
-        if probe.valid == Some(true) {
-            let refreshed = probe.auth_bytes.as_deref().unwrap_or(&saved_bytes);
-            let refreshed_identity = validate_auth(refreshed)?;
-            if saved_identity.has_stable_field()
-                && refreshed_identity.has_stable_field()
-                && !identities_match(&saved_identity, &refreshed_identity)
-            {
-                return Ok(AccountStatusSnapshot {
-                    checked_at,
-                    valid: Some(false),
-                    plan_type: probe.plan_type,
-                    five_hour: None,
-                    long_window: None,
-                    error: Some(
-                        "Codex refreshed a different account than the saved credential".into(),
-                    ),
-                });
-            }
-
-            let final_bytes = if sync_active_back && self.paths.codex_auth_path.exists() {
-                choose_newer_auth(std::fs::read(&self.paths.codex_auth_path)?, refreshed)
-            } else {
-                refreshed.to_vec()
-            };
-            atomic_write(&saved_path, &final_bytes)?;
-            verify_bytes(&saved_path, &final_bytes)?;
-            if sync_active_back {
-                atomic_write(&self.paths.codex_auth_path, &final_bytes)?;
-                verify_bytes(&self.paths.codex_auth_path, &final_bytes)?;
-            }
-        }
-
         Ok(AccountStatusSnapshot {
             checked_at,
             valid: probe.valid,
@@ -1193,12 +1171,73 @@ impl Cas {
         })
     }
 
+    /// Persist a successfully rotated OAuth token immediately, regardless of
+    /// whether the subsequent usage/model request succeeds. Never overwrite
+    /// a different account if Codex switched auth while the probe was in flight.
+    fn persist_rotated_auth(
+        &self,
+        account: &AccountRecord,
+        original: &[u8],
+        refreshed: &[u8],
+        sync_active_back: bool,
+    ) -> Result<()> {
+        let before = validate_auth(original)?;
+        let after = validate_auth(refreshed)?;
+        if (before.has_stable_field()
+            && after.has_stable_field()
+            && !identities_match(&before, &after))
+            || (account.identity().has_stable_field()
+                && after.has_stable_field()
+                && !identities_match(&account.identity(), &after))
+        {
+            return Err(CasError::Verification(
+                "refreshed credential belongs to a different account".into(),
+            ));
+        }
+
+        let active_before = if sync_active_back && self.paths.codex_auth_path.exists() {
+            let active = self.read_stable_active_auth()?;
+            let active_identity = validate_auth(&active)?;
+            identities_match(&account.identity(), &active_identity).then_some(active)
+        } else {
+            None
+        };
+        let final_bytes = match active_before.as_deref() {
+            Some(active) if active == original => refreshed.to_vec(),
+            Some(active) => choose_newer_auth(active.to_vec(), refreshed),
+            None => refreshed.to_vec(),
+        };
+
+        let saved_path = self.paths.account_auth_path(&account.id);
+        self.paths.ensure_account_dir(&account.id)?;
+        atomic_write(&saved_path, &final_bytes)?;
+        verify_bytes(&saved_path, &final_bytes)?;
+
+        if let Some(active_before) = active_before {
+            // The live Codex auth may have changed while we were writing CAS
+            // storage. Do not clobber a newer login or another account.
+            let active_now = self.read_stable_active_auth()?;
+            if active_now == active_before && active_now != final_bytes {
+                atomic_write(&self.paths.codex_auth_path, &final_bytes)?;
+                verify_bytes(&self.paths.codex_auth_path, &final_bytes)?;
+            } else if active_now != active_before {
+                let active_identity = validate_auth(&active_now)?;
+                if identities_match(&account.identity(), &active_identity) {
+                    let newest = choose_newer_auth(final_bytes, &active_now);
+                    atomic_write(&saved_path, &newest)?;
+                    verify_bytes(&saved_path, &newest)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn test_one_saved_account(
         &self,
         account: AccountRecord,
         active_bytes: Option<&[u8]>,
         is_active: bool,
-    ) -> Result<(AccountTestResult, Option<Vec<u8>>, bool)> {
+    ) -> Result<AccountTestResult> {
         let saved_path = self.paths.account_auth_path(&account.id);
         let bytes = if saved_path.exists() {
             match (is_active, active_bytes) {
@@ -1208,7 +1247,7 @@ impl Cas {
         } else if is_active {
             active_bytes.unwrap_or_default().to_vec()
         } else {
-            return Ok((failed_test(account, "saved auth is missing"), None, false));
+            return Ok(failed_test(account, "saved auth is missing"));
         };
 
         let identity = validate_auth(&bytes)?;
@@ -1216,29 +1255,30 @@ impl Cas {
             && identity.has_stable_field()
             && !identities_match(&account.identity(), &identity)
         {
-            return Ok((
-                failed_test(account, "saved auth belongs to a different account"),
-                None,
-                false,
+            return Ok(failed_test(
+                account,
+                "saved auth belongs to a different account",
             ));
         }
 
-        let probe = match test_account_streaming(&bytes) {
+        // In case Codex refreshed the active account since CAS last saved it,
+        // bring the saved slot forward before attempting another refresh.
+        self.paths.ensure_account_dir(&account.id)?;
+        atomic_write(&saved_path, &bytes)?;
+        verify_bytes(&saved_path, &bytes)?;
+        let mut save_rotation =
+            |refreshed: &[u8]| self.persist_rotated_auth(&account, &bytes, refreshed, is_active);
+        let probe = match test_account_streaming(&bytes, &mut save_rotation) {
             Ok(probe) => probe,
-            Err(error) => return Ok((failed_test(account, &error.to_string()), None, false)),
+            Err(error) => return Ok(failed_test(account, &error.to_string())),
         };
-        let refreshed = probe.auth_bytes.clone();
-        Ok((
-            AccountTestResult {
-                account,
-                reasoning_effort: probe.reasoning_effort,
-                response: probe.response,
-                error: probe.error,
-                request_headers: probe.request_headers,
-            },
-            refreshed,
-            is_active,
-        ))
+        Ok(AccountTestResult {
+            account,
+            reasoning_effort: probe.reasoning_effort,
+            response: probe.response,
+            error: probe.error,
+            request_headers: probe.request_headers,
+        })
     }
 
     fn read_stable_active_auth(&self) -> Result<Vec<u8>> {
@@ -1477,6 +1517,143 @@ mod tests {
         let app = tempfile::tempdir().unwrap();
         let cas = Cas::new(CasPaths::from_codex_home(codex.path().to_path_buf())).unwrap();
         (app, codex, cas)
+    }
+
+    #[test]
+    fn oauth_rotation_is_saved_even_when_usage_probe_fails() {
+        for valid in [Some(false), None] {
+            let (_app, codex, cas) = cas();
+            let old = auth_at(
+                "rotation@example.com",
+                "acc-rotation",
+                "2026-01-01T00:00:00Z",
+            );
+            let refreshed = auth_at(
+                "rotation@example.com",
+                "acc-rotation",
+                "2026-01-02T00:00:00Z",
+            );
+            std::fs::write(codex.path().join("auth.json"), &old).unwrap();
+            let account = cas.import_current(None).unwrap();
+
+            let snapshot = cas
+                .refresh_saved_account_status_with(
+                    &account,
+                    Some(&old),
+                    true,
+                    |before, on_refresh| {
+                        assert_eq!(before, old);
+                        on_refresh(&refreshed)?;
+                        Ok(AccountProbe {
+                            valid,
+                            plan_type: None,
+                            five_hour: None,
+                            long_window: None,
+                            error: Some("usage endpoint failed after OAuth rotation".into()),
+                        })
+                    },
+                )
+                .unwrap();
+
+            assert_eq!(snapshot.valid, valid);
+            assert_eq!(
+                std::fs::read(cas.paths.account_auth_path(&account.id)).unwrap(),
+                refreshed
+            );
+            assert_eq!(
+                std::fs::read(&cas.paths.codex_auth_path).unwrap(),
+                refreshed
+            );
+        }
+    }
+
+    #[test]
+    fn oauth_rotation_is_saved_before_later_probe_error() {
+        let (_app, codex, cas) = cas();
+        let old = auth_at("rotate@example.com", "acc-rotate", "2026-01-01T00:00:00Z");
+        let refreshed = auth_at("rotate@example.com", "acc-rotate", "2026-01-02T00:00:00Z");
+        std::fs::write(codex.path().join("auth.json"), &old).unwrap();
+        let account = cas.import_current(None).unwrap();
+
+        let status = cas
+            .refresh_saved_account_status_with(&account, Some(&old), true, |_, on_refresh| {
+                on_refresh(&refreshed)?;
+                Err(CasError::Remote("simulated usage request failed".into()))
+            })
+            .unwrap();
+
+        assert_eq!(status.valid, None);
+        assert!(status.error.as_deref().unwrap().contains("simulated usage"));
+        assert_eq!(
+            std::fs::read(cas.paths.account_auth_path(&account.id)).unwrap(),
+            refreshed
+        );
+        assert_eq!(
+            std::fs::read(&cas.paths.codex_auth_path).unwrap(),
+            refreshed
+        );
+    }
+
+    #[test]
+    fn oauth_rotation_does_not_clobber_a_different_active_account() {
+        let (_app, codex, cas) = cas();
+        let old = auth_at("rotate@example.com", "acc-rotate", "2026-01-01T00:00:00Z");
+        let refreshed = auth_at("rotate@example.com", "acc-rotate", "2026-01-02T00:00:00Z");
+        let other = auth_at("other@example.com", "acc-other", "2026-01-03T00:00:00Z");
+        std::fs::write(codex.path().join("auth.json"), &old).unwrap();
+        let account = cas.import_current(None).unwrap();
+
+        let status = cas
+            .refresh_saved_account_status_with(&account, Some(&old), true, |_, on_refresh| {
+                // Simulate Codex switching accounts during a network request.
+                std::fs::write(codex.path().join("auth.json"), &other).unwrap();
+                on_refresh(&refreshed)?;
+                Ok(AccountProbe {
+                    valid: Some(true),
+                    plan_type: None,
+                    five_hour: None,
+                    long_window: None,
+                    error: None,
+                })
+            })
+            .unwrap();
+
+        assert_eq!(status.valid, Some(true));
+        assert_eq!(std::fs::read(&cas.paths.codex_auth_path).unwrap(), other);
+        assert_eq!(
+            std::fs::read(cas.paths.account_auth_path(&account.id)).unwrap(),
+            refreshed
+        );
+    }
+
+    #[test]
+    fn rotated_credential_must_match_original_account() {
+        let (_app, codex, cas) = cas();
+        let old = auth_at("rotate@example.com", "acc-rotate", "2026-01-01T00:00:00Z");
+        let wrong = auth_at("other@example.com", "acc-other", "2026-01-02T00:00:00Z");
+        std::fs::write(codex.path().join("auth.json"), &old).unwrap();
+        let account = cas.import_current(None).unwrap();
+
+        let status = cas
+            .refresh_saved_account_status_with(&account, Some(&old), true, |_, on_refresh| {
+                on_refresh(&wrong)?;
+                unreachable!("bad token must not be accepted")
+            })
+            .unwrap();
+
+        assert_eq!(status.valid, None);
+        assert!(
+            status
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("different account")
+        );
+        assert_eq!(std::fs::read(&cas.paths.codex_auth_path).unwrap(), old);
+        assert_eq!(
+            std::fs::read(cas.paths.account_auth_path(&account.id)).unwrap(),
+            old
+        );
     }
 
     #[test]

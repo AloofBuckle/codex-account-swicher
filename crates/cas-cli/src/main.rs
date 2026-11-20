@@ -1043,9 +1043,9 @@ fn print_local_usage(report: &UsageReport, mode: UsageDisplayMode) {
     println!(
         "{}",
         label(if chinese {
-            "速度/fast："
+            "请求的服务档位："
         } else {
-            "Speed/fast:"
+            "Requested service tiers:"
         })
     );
     for tier in &report.tiers {
@@ -1087,47 +1087,53 @@ fn print_local_usage(report: &UsageReport, mode: UsageDisplayMode) {
     }
     let price = &report.pricing;
     println!("{}", label(if chinese { "总价：" } else { "Total price:" }));
-    println!(
-        "  {}",
-        [
-            usd_field(
-                if chinese { "标准费用" } else { "Standard" },
-                &price.standard_usd
-            ),
-            usd_field(
-                if chinese {
-                    "写缓存溢价（已含）"
-                } else {
-                    "cache-write uplift (included)"
-                },
-                &price.cache_write_premium_usd,
-            ),
-            field(
-                if chinese {
-                    "费率日期"
-                } else {
-                    "rates as of"
-                },
-                &price.as_of,
-                Color::Blue
-            ),
-            field(
-                if chinese { "已计价" } else { "priced" },
-                &format!("{} / {}", price.priced_responses, report.responses),
-                Color::Green
-            ),
-            count_field(
-                if chinese {
-                    "长上下文加价"
-                } else {
-                    "long context"
-                },
-                price.long_context_responses,
-                Color::Yellow
-            ),
-        ]
-        .join(&separator())
-    );
+    let standard_label = if chinese { "标准费用" } else { "Standard" };
+    let estimate_label = if chinese {
+        "按请求档位估算"
+    } else {
+        "Requested-tier estimate"
+    };
+    let mut total_fields = vec![usd_field(standard_label, &price.standard_usd)];
+    if mode == UsageDisplayMode::Detailed
+        || price.estimated_usd != price.standard_usd
+        || price.tier_unpriced_responses > 0
+    {
+        total_fields.push(usd_field(estimate_label, &price.estimated_usd));
+    }
+    total_fields.extend([
+        usd_field(
+            if chinese {
+                "标准价含写缓存溢价"
+            } else {
+                "Standard cache-write uplift (included)"
+            },
+            &price.cache_write_premium_usd,
+        ),
+        field(
+            if chinese {
+                "费率日期"
+            } else {
+                "rates as of"
+            },
+            &price.as_of,
+            Color::Blue,
+        ),
+        field(
+            if chinese { "已计价" } else { "priced" },
+            &format!("{} / {}", price.priced_responses, report.responses),
+            Color::Green,
+        ),
+        count_field(
+            if chinese {
+                "长上下文加价"
+            } else {
+                "long context"
+            },
+            price.long_context_responses,
+            Color::Yellow,
+        ),
+    ]);
+    println!("  {}", total_fields.join(&separator()));
     if mode == UsageDisplayMode::Detailed {
         println!(
             "{}",
@@ -1148,18 +1154,111 @@ fn print_local_usage(report: &UsageReport, mode: UsageDisplayMode) {
                         item.responses,
                         Color::Green
                     ),
-                    usd_field("Standard", &item.standard_usd),
+                    usd_field(standard_label, &item.standard_usd),
+                    usd_field(estimate_label, &item.estimated_usd),
                     usd_field(
                         if chinese {
-                            "写缓存溢价（已含）"
+                            "标准价含写缓存溢价"
                         } else {
-                            "cache-write uplift (included)"
+                            "Standard cache-write uplift (included)"
                         },
                         &item.cache_write_premium_usd,
                     ),
                 ]
                 .join(&separator())
             );
+        }
+        println!(
+            "{}",
+            label(if chinese {
+                "按计价模式："
+            } else {
+                "By pricing mode:"
+            })
+        );
+        for group in &price.modes {
+            let name = match (chinese, group.mode) {
+                (true, cas_core::PricingMode::Subscription) => "订阅",
+                (true, cas_core::PricingMode::ApiKey) => "API Key",
+                (false, cas_core::PricingMode::Subscription) => "Subscription",
+                (false, cas_core::PricingMode::ApiKey) => "API Key",
+            };
+            println!("  {}", paint(name, Color::Cyan));
+            println!(
+                "    {}",
+                [
+                    count_field(
+                        if chinese { "响应" } else { "responses" },
+                        group.responses,
+                        Color::Green
+                    ),
+                    count_field(
+                        if chinese { "已计价" } else { "priced" },
+                        group.priced_responses,
+                        Color::Green
+                    ),
+                    token_field(
+                        if chinese { "输入" } else { "input" },
+                        group.tokens.input_tokens,
+                        Color::White,
+                        mode
+                    ),
+                    token_field(
+                        if chinese {
+                            "缓存读取"
+                        } else {
+                            "cache read"
+                        },
+                        group.tokens.cached_input_tokens,
+                        Color::Magenta,
+                        mode
+                    ),
+                    token_field(
+                        if chinese {
+                            "缓存写入"
+                        } else {
+                            "cache write"
+                        },
+                        group.tokens.cache_write_input_tokens,
+                        Color::Blue,
+                        mode
+                    ),
+                    token_field(
+                        if chinese { "输出" } else { "output" },
+                        group.tokens.output_tokens,
+                        Color::White,
+                        mode
+                    ),
+                    usd_field(standard_label, &group.standard_usd),
+                    usd_field(estimate_label, &group.estimated_usd),
+                    usd_field(
+                        if chinese {
+                            "标准价含写缓存溢价"
+                        } else {
+                            "Standard cache-write uplift (included)"
+                        },
+                        &group.cache_write_premium_usd
+                    ),
+                ]
+                .join(&separator())
+            );
+            for model in &group.models {
+                println!(
+                    "    {}{}{}",
+                    paint(&model.model, Color::Magenta),
+                    dim(if chinese { "：" } else { ": " }),
+                    [
+                        count_field(
+                            if chinese { "响应" } else { "responses" },
+                            model.responses,
+                            Color::Green
+                        ),
+                        usd_field(standard_label, &model.standard_usd),
+                        usd_field(estimate_label, &model.estimated_usd),
+                    ]
+                    .join(&separator())
+                );
+            }
         }
     }
     if price.unpriced_responses > 0 {
@@ -1187,6 +1286,25 @@ fn print_local_usage(report: &UsageReport, mode: UsageDisplayMode) {
             }
         }
     }
+    if price.tier_unpriced_responses > 0 {
+        eprintln!(
+            "{}{}",
+            count_field(
+                if chinese {
+                    "请求档位未计价"
+                } else {
+                    "unpriced requested tiers"
+                },
+                price.tier_unpriced_responses,
+                Color::Yellow
+            ),
+            dim(if chinese {
+                "（仅排除在按请求档位估算之外）"
+            } else {
+                " (excluded only from the requested-tier estimate)"
+            })
+        );
+    }
     if report.warning_count > 0 && mode == UsageDisplayMode::Detailed {
         eprintln!(
             "{}{}:",
@@ -1206,9 +1324,9 @@ fn print_local_usage(report: &UsageReport, mode: UsageDisplayMode) {
     println!(
         "{}",
         dim(if chinese {
-            "仅供参考"
+            "仅供参考；请求档位不代表实际执行档位。"
         } else {
-            "For reference only"
+            "Reference estimates only; requested tiers may differ from served tiers."
         })
     );
 }
@@ -1306,10 +1424,10 @@ fn print_ui_help(target: Option<&str>) {
             "删除一个已保存账号\n\n用法：cas remove [完整邮箱] 或 cas delete [完整邮箱]\n\n参数：\n  [完整邮箱]  完整邮箱地址；同邮箱多个账号ID时进入账号选择器\n\n行为：\n  当前生效 auth 在列表中标为锁定，删除前需再次交互确认。\n  确认后先关闭 Codex 进程，再删除当前 auth.json 及 CAS 中保存的对应账号；其他账号不受影响。\n  非交互终端不允许删除生效账号。\n\n选项：\n  -h, --help  显示帮助"
         ),
         "usage" | "cost" | "price" => println!(
-            "只读统计 Codex 本地 JSONL 用量及 API 等价美元费用\n\n用法：cas usage [路径] [--summary|--detailed] [--json]\n      cas cost [路径] [--summary|--detailed] [--json]\n      cas price [路径] [--summary|--detailed] [--json]\n      cas [--summary|--detailed]（先进入主菜单，再选择 usage）\n\n参数：\n  [路径]    可选 JSONL 文件或目录；默认扫描 CODEX_HOME/sessions 与 archived_sessions\n\n交互选择：\n  1d（今天）、24h、3d、7d、1m、all，或手动输入起始和终止日期。\n  手动编辑 yyyy/mm/dd/hh/mm，上下键切换，留空字段按当前时间填充。\n  --json 或重定向输出时不弹出选择页面，默认统计全部。\n\n行为：\n  不指定格式时默认 --summary：Token 使用 K/M/B 简写，隐藏按模型用量、模型分价与扫描警告。\n  --detailed：显示原始完整 Token 数量、按模型详情和所有扫描警告。\n  --json：保留全部精确数值及警告，不受显示格式参数影响。\n  仅精确匹配 GPT-5.2 至 GPT-6.1 官方模型 ID；支持缓存和长上下文。\n  按官方 2026-10-08 标准价格快照计价，不推断 Fast 实际执行 tier，非 ChatGPT 实际扣费。\n\n选项：\n  --summary   紧凑显示汇总数据（默认），也可放在 cas 主菜单入口\n  --detailed  显示完整用量、分价和警告，与 --summary 互斥\n  --json      输出逐响应 Token、计价和汇总 JSON\n  -h, --help  显示帮助"
+            "只读统计 Codex 本地 JSONL 用量与订阅/API Key 参考费用\n\n用法：cas usage [路径] [--summary|--detailed] [--json]\n      cas cost [路径] [--summary|--detailed] [--json]\n      cas price [路径] [--summary|--detailed] [--json]\n      cas [--summary|--detailed]（先进入主菜单，再选择 usage）\n\n参数：\n  [路径]    可选 JSONL 文件或目录；默认扫描 CODEX_HOME/sessions 与 archived_sessions\n\n交互选择：\n  1d（今天）、24h、3d、7d、1m、all，或手动输入起始和终止日期。\n  手动编辑 yyyy/mm/dd/hh/mm，上下键切换，留空字段按当前时间填充。\n  --json 或重定向输出时不弹出选择页面，默认统计全部。\n\n行为：\n  不指定格式时默认 --summary：Token 使用 K/M/B 简写，隐藏按模型用量、模型分价与扫描警告。\n  --detailed：显示完整 Token、按模型及订阅/API Key 计价模式详情和扫描警告。\n  --json：保留全部精确数值及警告，不受显示格式参数影响。\n  仅匹配已收录的精确模型 ID；订阅与 API Key 分别使用各模型的缓存、长上下文和服务档位规则。\n  仅请求日志明确为 API Key 才采用 API 费率，其余采用订阅参考费率。按请求档位估算与标准费用分列；请求档位不代表实际执行档位，也不代表账单。\n\n选项：\n  --summary   紧凑显示汇总数据（默认），也可放在 cas 主菜单入口\n  --detailed  显示完整用量、分价和警告，与 --summary 互斥\n  --json      输出逐响应 Token、计价和汇总 JSON\n  -h, --help  显示帮助"
         ),
         _ => println!(
-            "Codex 的 ChatGPT 账号切换器\n\n用法：cas [--summary|--detailed] [命令]\n\n命令（每个名字单独使用）：\n  login                登录 ChatGPT 账号\n  status               刷新凭据有效性和 Codex 剩余用量\n  test、refresh         并发测试所有账号的 gpt-6-luna 流式响应\n  switch、enable        结束 Codex 并切换账号\n  import、input         导入 auth.json\n  remove、delete        删除已保存账号\n  usage、cost、price     只读统计本地 JSONL Token 消耗及 API 等价美元价格\n  help                 显示帮助\n\n选项：\n  --summary            用量概要模式（默认，可带入主菜单）\n  --detailed           用量详细模式（可带入主菜单）\n  -h, --help           显示帮助\n  -V, --version        显示版本"
+            "Codex 的 ChatGPT 账号切换器\n\n用法：cas [--summary|--detailed] [命令]\n\n命令（每个名字单独使用）：\n  login                登录 ChatGPT 账号\n  status               刷新凭据有效性和 Codex 剩余用量\n  test、refresh         并发测试所有账号的 gpt-6-luna 流式响应\n  switch、enable        结束 Codex 并切换账号\n  import、input         导入 auth.json\n  remove、delete        删除已保存账号\n  usage、cost、price     只读统计本地 JSONL Token 消耗及订阅/API Key 参考美元价格\n  help                 显示帮助\n\n选项：\n  --summary            用量概要模式（默认，可带入主菜单）\n  --detailed           用量详细模式（可带入主菜单）\n  -h, --help           显示帮助\n  -V, --version        显示版本"
         ),
     }
 }
