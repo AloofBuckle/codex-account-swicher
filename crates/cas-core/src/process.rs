@@ -92,10 +92,16 @@ fn desktop_owner(system: &System, pid: Pid) -> Option<Pid> {
 }
 
 fn termination_targets(system: &System, codex_pids: &HashSet<Pid>) -> HashSet<Pid> {
-    codex_pids
-        .iter()
-        .map(|pid| desktop_owner(system, *pid).unwrap_or(*pid))
-        .collect()
+    // A Codex app-server can remain alive while its ChatGPT desktop owner is
+    // shutting down. Signal both processes so the owner can close gracefully
+    // while the actual Codex worker receives the same shutdown request.
+    let mut targets = codex_pids.clone();
+    targets.extend(
+        codex_pids
+            .iter()
+            .filter_map(|pid| desktop_owner(system, *pid)),
+    );
+    targets
 }
 
 fn info_for(system: &System, pids: &HashSet<Pid>) -> Vec<ProcessInfo> {

@@ -1,16 +1,28 @@
 %global debug_package %{nil}
 
 Name:           cas
-Version:        0.1.43
+Version:        0.1.44
 Release:        1
 Summary:        ChatGPT account switcher for Codex
 License:        Unlicense
 Source0:        cas
 Source1:        LICENSE
+Source2:        cachat
 
 %description
 CAS stores multiple Codex ChatGPT credentials under the current user's
 .codex/cas directory and switches the active .codex/auth.json credential.
+
+%package -n cachat
+Version:        0.1
+Release:        14
+Summary:        Streaming terminal chat using saved CAS logins
+Requires:       cas%{?_isa} >= 0.1.43
+Recommends:     (wl-clipboard or xclip)
+
+%description -n cachat
+Codex Account Chat is a streaming multi-turn chat client with image input,
+image generation, web search, context compaction, and per-turn token usage.
 
 %prep
 
@@ -18,13 +30,38 @@ CAS stores multiple Codex ChatGPT credentials under the current user's
 
 %install
 install -Dpm0755 %{SOURCE0} %{buildroot}%{_bindir}/cas
+install -Dpm0755 %{SOURCE2} %{buildroot}%{_bindir}/cachat
 install -Dpm0644 %{SOURCE1} %{buildroot}%{_licensedir}/%{name}/LICENSE
 
 %files
 %{_bindir}/cas
 %license %{_licensedir}/%{name}/LICENSE
 
+%files -n cachat
+%{_bindir}/cachat
+
 %changelog
+* Thu Nov 26 2026 CAS Project <cas@localhost> - 0.1-14
+- Add /delete session selection and safe session removal to cachat
+
+* Wed Nov 25 2026 CAS Project <cas@localhost> - 0.1.44-1
+- Add catalog-aware Standard, Fast and Ultrafast speed selection in cachat 0.1-13
+- Persist requested speed and report the upstream response service tier
+
+* Sat Nov 21 2026 CAS Project <cas@localhost> - 0.1.44-1
+- Package the cachat account-authenticated chat client as a separate RPM
+- Share the localized account selector and terminal styling in cachat 0.1-2
+- Make web search available during regular chat in cachat 0.1-3
+- Save must, optional, or disable search mode per session in cachat 0.1-4
+- Request and stream upstream reasoning summaries in cachat 0.1-5
+- Show the current search and summary modes in their selectors in cachat 0.1-6
+- Add a usage panel and inline pasted image tags in cachat 0.1-7
+- Edit image tags as atomic units and save model preferences in cachat 0.1-8
+- Keep the terminal composer active during streaming in cachat 0.1-9
+- Prefer WebSockets with retry and SSE fallback, and preserve interrupted turns in cachat 0.1-10
+- Add up and down cursor movement in the cachat 0.1-11 composer
+- Render Markdown in the terminal and preserve the literal prompt in cachat 0.1-12
+
 * Fri Nov 20 2026 CAS Project <cas@localhost> - 0.1.43-1
 - Add GPT-6.2 Astra, GPT-6.2 Sol and GPT-6.1 Terra usage estimates
 - Separate per-model API and subscription context and service-tier pricing

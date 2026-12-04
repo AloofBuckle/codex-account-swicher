@@ -2,78 +2,21 @@ mod usage_range;
 
 use cas_core::{
     AccountChoice, AccountStatus, Cas, CasError, CasPaths, CurrentAccount, UsageReport,
-    UsageWindow, scan_codex_usage_in_range,
+    scan_codex_usage_in_range,
 };
+use cas_ui::{
+    AccountSelectionMode, RawModeGuard, clear_selector, count_field, cycle_selection, dim, field,
+    format_account_choice_for_action, format_current_auth, format_usage_window, is_cancel_key,
+    is_selected_active, label, menu_rendered_rows, paint, refresh_account_choices, select_menu,
+    separator, unavailable_usage, wrapped_rows, zh,
+};
+#[cfg(test)]
+use cas_ui::{format_account_choice, usage_color, visible_width};
 use chrono::{DateTime, Local, Utc};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
-use crossterm::{
-    cursor,
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
-    queue,
-    style::{Attribute, Color, Print, SetAttribute, Stylize, style},
-    terminal::{self, Clear, ClearType},
-};
-use std::io::{self, IsTerminal, Write};
+use crossterm::style::Color;
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
-use unicode_width::UnicodeWidthStr;
-
-fn zh() -> bool {
-    cas_core::ui_is_chinese()
-}
-
-fn color_enabled() -> bool {
-    io::stdout().is_terminal()
-        && std::env::var_os("NO_COLOR").is_none()
-        && std::env::var("TERM").ok().as_deref() != Some("dumb")
-}
-
-fn paint(text: impl AsRef<str>, color: Color) -> String {
-    let text = text.as_ref();
-    if color_enabled() {
-        format!("{}", style(text).with(color))
-    } else {
-        text.to_owned()
-    }
-}
-
-fn label(text: impl AsRef<str>) -> String {
-    paint(text, Color::Cyan)
-}
-
-fn dim(text: impl AsRef<str>) -> String {
-    paint(text, Color::DarkGrey)
-}
-
-fn separator() -> String {
-    dim(" | ")
-}
-
-fn usage_color(percent: i32) -> Color {
-    let percent = percent.clamp(0, 100);
-    let (r, g) = if percent <= 50 {
-        (255, ((percent * 255 + 25) / 50) as u8)
-    } else {
-        ((((100 - percent) * 255 + 25) / 50) as u8, 255)
-    };
-    Color::Rgb { r, g, b: 0 }
-}
-
-fn usage_value(percent: i32) -> String {
-    paint(format!("{percent}%"), usage_color(percent))
-}
-
-fn unavailable_usage(label_text: &str) -> String {
-    let value = if zh() { "不可用" } else { "unavailable" };
-    format!("{}{}{}", label(label_text), dim("="), dim(value))
-}
-
-fn field(label_text: &str, value: &str, color: Color) -> String {
-    format!("{}{}{}", label(label_text), dim("="), paint(value, color))
-}
-
-fn count_field(label_text: &str, value: impl std::fmt::Display, color: Color) -> String {
-    field(label_text, &value.to_string(), color)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UsageDisplayMode {
@@ -223,13 +166,6 @@ enum MainAction {
     Remove,
     Usage,
     Help,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AccountSelectionMode {
-    General,
-    Switch,
-    Remove,
 }
 
 fn main() {
@@ -1432,21 +1368,6 @@ fn print_ui_help(target: Option<&str>) {
     }
 }
 
-struct RawModeGuard;
-
-impl RawModeGuard {
-    fn enable() -> io::Result<Self> {
-        terminal::enable_raw_mode()?;
-        Ok(Self)
-    }
-}
-
-impl Drop for RawModeGuard {
-    fn drop(&mut self) {
-        let _ = terminal::disable_raw_mode();
-    }
-}
-
 fn select_matching_account(
     cas: &Cas,
     prompt: &str,
@@ -1475,52 +1396,6 @@ fn select_account(
         .map(|choice| format_account_choice_for_action(choice, current, mode))
         .collect();
     Ok(select_menu(prompt, &labels, true)?.map(|index| accounts[index].clone()))
-}
-
-fn is_selected_active(choice: &AccountChoice, current: &CurrentAccount) -> bool {
-    current
-        .account
-        .as_ref()
-        .is_some_and(|active| active.id == choice.account.id)
-}
-
-fn format_account_choice_for_action(
-    choice: &AccountChoice,
-    current: Option<&CurrentAccount>,
-    mode: AccountSelectionMode,
-) -> String {
-    let is_active = current.is_some_and(|current| is_selected_active(choice, current));
-    if !is_active || mode == AccountSelectionMode::General {
-        return format_account_choice(choice);
-    }
-    let marker = if mode == AccountSelectionMode::Remove {
-        if zh() {
-            "[锁定·当前生效] "
-        } else {
-            "[LOCKED·ACTIVE] "
-        }
-    } else if zh() {
-        "[当前生效] "
-    } else {
-        "[ACTIVE] "
-    };
-
-    let mut active_choice = choice.clone();
-    if let Some(plan) = current.and_then(|current| current.plan_type.as_ref()) {
-        active_choice.auth_type = Some(plan.clone());
-    }
-    format!(
-        "{}{}",
-        paint(
-            marker,
-            if mode == AccountSelectionMode::Remove {
-                Color::Yellow
-            } else {
-                Color::Green
-            }
-        ),
-        format_account_choice(&active_choice)
-    )
 }
 
 fn confirm_active_removal(choice: &AccountChoice) -> cas_core::Result<bool> {
@@ -1568,136 +1443,6 @@ fn confirm_active_removal(choice: &AccountChoice) -> cas_core::Result<bool> {
     ))
 }
 
-fn refresh_account_choices(
-    cas: &Cas,
-    accounts: &[AccountChoice],
-) -> cas_core::Result<Vec<AccountChoice>> {
-    let ids: Vec<_> = accounts
-        .iter()
-        .map(|account| account.account.id.clone())
-        .collect();
-    let _ = cas.status_ids(&ids)?;
-
-    let refreshed = cas.account_choices()?;
-    let by_id: std::collections::HashMap<_, _> = refreshed
-        .into_iter()
-        .map(|choice| (choice.account.id.clone(), choice))
-        .collect();
-    accounts
-        .iter()
-        .map(|choice| {
-            by_id.get(&choice.account.id).cloned().ok_or_else(|| {
-                CasError::Verification(format!(
-                    "account disappeared while refreshing selector: {}",
-                    choice.account.id
-                ))
-            })
-        })
-        .collect()
-}
-
-fn format_account_choice(choice: &AccountChoice) -> String {
-    let account = &choice.account;
-    let email = account.email.as_deref().unwrap_or(if zh() {
-        "<未知邮箱>"
-    } else {
-        "<unknown-email>"
-    });
-    let auth_type = choice
-        .auth_type
-        .as_deref()
-        .unwrap_or(if zh() { "未知" } else { "unknown" });
-    let refresh = choice
-        .token_last_refresh_millis
-        .and_then(DateTime::<Utc>::from_timestamp_millis)
-        .map(|timestamp| timestamp.format("%Y-%m-%d %H:%M:%SZ").to_string())
-        .unwrap_or_else(|| {
-            if zh() {
-                "未知".into()
-            } else {
-                "unknown".into()
-            }
-        });
-    let workspace =
-        account
-            .account_id
-            .as_deref()
-            .unwrap_or(if zh() { "未知" } else { "unknown" });
-    let alias = account
-        .alias
-        .as_deref()
-        .filter(|alias| !alias.trim().is_empty())
-        .map(|alias| {
-            let key = if zh() { "别名" } else { "alias" };
-            format!(
-                "{}{}{}{}",
-                label(key),
-                dim("="),
-                paint(alias, Color::Yellow),
-                separator()
-            )
-        })
-        .unwrap_or_default();
-    let usage = account
-        .last_status
-        .as_ref()
-        .map(|status| {
-            let five = status
-                .five_hour
-                .as_ref()
-                .map(|window| format_usage_window(if zh() { "5小时" } else { "5h" }, window))
-                .unwrap_or_else(|| unavailable_usage(if zh() { "5小时" } else { "5h" }));
-            let long = status
-                .long_window
-                .as_ref()
-                .map(|window| {
-                    let label = if zh() {
-                        match window.label() {
-                            "week" => "周",
-                            "30d" => "30天",
-                            _ => "长期",
-                        }
-                    } else {
-                        window.label()
-                    };
-                    format_usage_window(label, window)
-                })
-                .unwrap_or_else(|| unavailable_usage(if zh() { "周/30天" } else { "week/30d" }));
-            format!("{five}{}{long}", separator())
-        })
-        .unwrap_or_else(|| {
-            format!(
-                "{}{}{}",
-                unavailable_usage(if zh() { "5小时" } else { "5h" }),
-                separator(),
-                unavailable_usage(if zh() { "周/30天" } else { "week/30d" })
-            )
-        });
-    let email = paint(email, Color::White);
-    let auth_type = field(if zh() { "套餐" } else { "plan" }, auth_type, Color::Blue);
-    let refresh = dim(refresh);
-    let workspace = paint(workspace, Color::Magenta);
-    let refresh_field = format!(
-        "{}{}{}",
-        label(if zh() { "凭据" } else { "token" }),
-        dim("="),
-        refresh
-    );
-    let workspace_field = format!(
-        "{}{}{}",
-        label(if zh() { "账号ID" } else { "account ID" }),
-        dim("="),
-        workspace
-    );
-    format!(
-        "{alias}{email}{}{auth_type}{}{usage}{}{refresh_field}{}{workspace_field}",
-        separator(),
-        separator(),
-        separator(),
-        separator(),
-    )
-}
-
 fn select_login_method() -> cas_core::Result<Option<LoginMethod>> {
     let labels = if zh() {
         ["浏览器".to_owned(), "设备码".to_owned()]
@@ -1729,168 +1474,6 @@ fn select_main_action() -> cas_core::Result<Option<MainAction>> {
         .map(|(_, label)| (*label).to_owned())
         .collect();
     Ok(select_menu("CAS", &labels, false)?.map(|index| ACTIONS[index].0))
-}
-
-/// The same wrap-around navigation is used by every keyboard selector,
-/// including the manually edited usage date fields.
-fn cycle_selection(selected: usize, count: usize, up: bool) -> usize {
-    if count == 0 {
-        return 0;
-    }
-    if up {
-        if selected == 0 {
-            count - 1
-        } else {
-            selected - 1
-        }
-    } else if selected == count - 1 {
-        0
-    } else {
-        selected + 1
-    }
-}
-
-fn select_menu(
-    prompt: &str,
-    labels: &[String],
-    with_exit: bool,
-) -> cas_core::Result<Option<usize>> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(CasError::Verification(if zh() {
-            "交互菜单需要终端".into()
-        } else {
-            "interactive menu requires a terminal".into()
-        }));
-    }
-    if labels.is_empty() {
-        return Ok(None);
-    }
-
-    let _raw = RawModeGuard::enable()?;
-    let mut stdout = io::stdout().lock();
-    let mut selected = 0usize;
-    let mut displayed_rows = 0u16;
-    let item_count = labels.len() + usize::from(with_exit);
-
-    loop {
-        if displayed_rows > 0 {
-            queue!(
-                stdout,
-                cursor::MoveUp(displayed_rows),
-                cursor::MoveToColumn(0),
-                Clear(ClearType::FromCursorDown)
-            )?;
-        }
-        let columns = terminal::size()?.0.max(1);
-        displayed_rows = menu_rendered_rows(prompt, labels, columns, with_exit);
-        queue!(stdout, Print(prompt), Print("\r\n"))?;
-        for index in 0..item_count {
-            let label = if with_exit && index == 0 {
-                if zh() { "不做更改" } else { "No changes" }
-            } else {
-                &labels[index - usize::from(with_exit)]
-            };
-            if index == selected {
-                queue!(
-                    stdout,
-                    SetAttribute(Attribute::Reverse),
-                    Print(format!("> {label}")),
-                    SetAttribute(Attribute::Reset),
-                    Print("\r\n")
-                )?;
-            } else {
-                queue!(stdout, Print(format!("  {label}\r\n")))?;
-            }
-        }
-        stdout.flush()?;
-
-        let Event::Key(key) = event::read()? else {
-            continue;
-        };
-        if key.kind == KeyEventKind::Release {
-            continue;
-        }
-        if is_cancel_key(key) {
-            clear_selector(&mut stdout, displayed_rows)?;
-            return Ok(None);
-        }
-        match key.code {
-            KeyCode::Up => selected = cycle_selection(selected, item_count, true),
-            KeyCode::Down => selected = cycle_selection(selected, item_count, false),
-            KeyCode::Enter => {
-                clear_selector(&mut stdout, displayed_rows)?;
-                return Ok(if with_exit {
-                    selected.checked_sub(1)
-                } else {
-                    Some(selected)
-                });
-            }
-            _ => {}
-        }
-    }
-}
-fn menu_rendered_rows(prompt: &str, labels: &[String], columns: u16, with_exit: bool) -> u16 {
-    let columns = usize::from(columns.max(1));
-    let mut rows = wrapped_rows(prompt, columns);
-    if with_exit {
-        rows = rows.saturating_add(wrapped_rows(
-            if zh() {
-                "> 不做更改"
-            } else {
-                "> No changes"
-            },
-            columns,
-        ));
-    }
-    for label in labels {
-        rows = rows.saturating_add(wrapped_rows(&format!("  {label}"), columns));
-    }
-    rows.min(usize::from(u16::MAX)) as u16
-}
-
-fn wrapped_rows(text: &str, columns: usize) -> usize {
-    visible_width(text).max(1).div_ceil(columns.max(1))
-}
-
-fn visible_width(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    let mut plain = String::with_capacity(text.len());
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'[') {
-            index += 2;
-            while index < bytes.len() {
-                let byte = bytes[index];
-                index += 1;
-                if (0x40..=0x7e).contains(&byte) {
-                    break;
-                }
-            }
-            continue;
-        }
-        let Some(ch) = text[index..].chars().next() else {
-            break;
-        };
-        plain.push(ch);
-        index += ch.len_utf8();
-    }
-    UnicodeWidthStr::width(plain.as_str())
-}
-
-fn is_cancel_key(key: KeyEvent) -> bool {
-    key.code == KeyCode::Esc
-        || (key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('c' | 'C')))
-}
-
-fn clear_selector(stdout: &mut impl Write, displayed_rows: u16) -> io::Result<()> {
-    queue!(
-        stdout,
-        cursor::MoveUp(displayed_rows),
-        cursor::MoveToColumn(0),
-        Clear(ClearType::FromCursorDown)
-    )?;
-    stdout.flush()
 }
 
 fn format_status(status: &AccountStatus) -> String {
@@ -1963,118 +1546,6 @@ fn format_status(status: &AccountStatus) -> String {
         parts.push(field("error", error, Color::Red));
     }
     parts.join(&separator())
-}
-
-fn format_usage_window(label_text: &str, window: &UsageWindow) -> String {
-    let reset = window
-        .resets_at
-        .and_then(|seconds| DateTime::<Utc>::from_timestamp(seconds, 0))
-        .map(|timestamp| {
-            timestamp
-                .with_timezone(&Local)
-                .format("%m-%d %H:%M")
-                .to_string()
-        });
-    match (zh(), reset) {
-        (true, Some(reset)) => {
-            format!(
-                "{}{}{}{}",
-                label(label_text),
-                dim("="),
-                usage_value(window.remaining_percent),
-                dim(format!("（刷新 {reset}）"))
-            )
-        }
-        (false, Some(reset)) => {
-            format!(
-                "{}{}{}{}",
-                label(label_text),
-                dim("="),
-                usage_value(window.remaining_percent),
-                dim(format!(" (resets {reset})"))
-            )
-        }
-        _ => format!(
-            "{}{}{}",
-            label(label_text),
-            dim("="),
-            usage_value(window.remaining_percent)
-        ),
-    }
-}
-
-fn format_current_auth(current: &cas_core::CurrentAccount) -> String {
-    let Some(identity) = current.identity.as_ref() else {
-        return if zh() {
-            "当前 auth：无".into()
-        } else {
-            "active auth: none".into()
-        };
-    };
-
-    let name = current
-        .account
-        .as_ref()
-        .map(|account| account.display_name())
-        .unwrap_or_else(|| identity.display_name());
-    let workspace = identity
-        .account_id
-        .as_deref()
-        .or_else(|| {
-            current
-                .account
-                .as_ref()
-                .and_then(|account| account.account_id.as_deref())
-        })
-        .unwrap_or(if zh() { "未知" } else { "unknown" });
-    let plan = current
-        .plan_type
-        .as_deref()
-        .unwrap_or(if zh() { "未知" } else { "unknown" });
-
-    if zh() {
-        let unmanaged = if current.managed {
-            ""
-        } else {
-            "（未纳入 CAS）"
-        };
-        format!(
-            "{}{}{}{}{}{}{}{}",
-            label("当前 auth："),
-            paint(name, Color::White),
-            dim(" ["),
-            field("账号ID", workspace, Color::Magenta),
-            separator(),
-            field("套餐", plan, Color::Blue),
-            dim("]"),
-            if unmanaged.is_empty() {
-                String::new()
-            } else {
-                paint(unmanaged, Color::Yellow)
-            }
-        )
-    } else {
-        let unmanaged = if current.managed {
-            ""
-        } else {
-            " (not managed by CAS)"
-        };
-        format!(
-            "{}{}{}{}{}{}{}{}",
-            label("active auth: "),
-            paint(name, Color::White),
-            dim(" ["),
-            field("account ID", workspace, Color::Magenta),
-            separator(),
-            field("plan", plan, Color::Blue),
-            dim("]"),
-            if unmanaged.is_empty() {
-                String::new()
-            } else {
-                paint(unmanaged, Color::Yellow)
-            }
-        )
-    }
 }
 
 fn print_test_result(result: &cas_core::AccountTestResult) {
@@ -2254,6 +1725,7 @@ mod tests {
                         resets_at: None,
                         window_duration_mins: Some(10_080),
                     }),
+                    credit_balance: None,
                     error: None,
                 }),
             },

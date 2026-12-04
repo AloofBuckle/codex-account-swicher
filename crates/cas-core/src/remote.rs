@@ -1,6 +1,7 @@
 use crate::auth::{auth_last_refresh_millis, identities_match, validate_auth};
 use crate::{
-    AuthIdentity, BrowserLogin, CasError, DeviceLogin, Result, UsageWindow, ui_is_chinese,
+    AuthIdentity, BrowserLogin, CasError, CreditBalance, DeviceLogin, Result, UsageWindow,
+    ui_is_chinese,
 };
 use base64::Engine as _;
 use reqwest::StatusCode;
@@ -36,6 +37,7 @@ pub(crate) struct AccountProbe {
     pub plan_type: Option<String>,
     pub five_hour: Option<UsageWindow>,
     pub long_window: Option<UsageWindow>,
+    pub credit_balance: Option<CreditBalance>,
     pub error: Option<String>,
 }
 
@@ -48,11 +50,42 @@ pub(crate) struct AccountTestProbe {
 }
 
 #[derive(Debug, Clone)]
-struct Credentials {
+pub(crate) struct Credentials {
     root: Value,
-    access_token: String,
+    pub(crate) access_token: String,
     refresh_token: Option<String>,
-    account_id: Option<String>,
+    pub(crate) account_id: Option<String>,
+}
+
+pub(crate) fn chat_login(
+    bytes: &[u8],
+    rejected_token: Option<&str>,
+) -> Result<(Credentials, Option<Vec<u8>>)> {
+    let credentials = parse_credentials(bytes)?;
+    if credentials
+        .root
+        .get("auth_mode")
+        .and_then(Value::as_str)
+        .is_some_and(|mode| {
+            !matches!(
+                mode,
+                "chatgpt" | "chatgptAuthTokens" | "chatgpt_auth_tokens"
+            )
+        })
+    {
+        return Err(CasError::InvalidAuth(
+            "cachat requires a ChatGPT login".into(),
+        ));
+    }
+    if credentials.refresh_token.is_some()
+        && (should_refresh(bytes, &credentials.access_token)
+            || rejected_token == Some(credentials.access_token.as_str()))
+    {
+        let refreshed = refresh_auth(http_client()?, &credentials, &auth_base_url())?;
+        ensure_same_identity(&validate_auth(bytes)?, &refreshed)?;
+        return Ok((parse_credentials(&refreshed)?, Some(refreshed)));
+    }
+    Ok((credentials, None))
 }
 
 pub(crate) fn probe_account(
@@ -134,6 +167,7 @@ fn probe_account_with_endpoints(
             plan_type: None,
             five_hour: None,
             long_window: None,
+            credit_balance: None,
             error: Some(message),
         });
     }
@@ -158,6 +192,7 @@ fn probe_account_with_endpoints(
         plan_type,
         five_hour,
         long_window,
+        credit_balance: parse_credit_balance(&payload),
         error: None,
     })
 }
@@ -837,14 +872,14 @@ fn usage_url() -> String {
         .unwrap_or_else(|| DEFAULT_USAGE_URL.into())
 }
 
-fn models_url() -> String {
+pub(crate) fn models_url() -> String {
     std::env::var("CAS_MODELS_URL")
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_MODELS_URL.into())
 }
 
-fn responses_url() -> String {
+pub(crate) fn responses_url() -> String {
     std::env::var("CAS_RESPONSES_URL")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -1055,6 +1090,23 @@ fn parse_usage_windows(payload: &Value) -> (Option<UsageWindow>, Option<UsageWin
     (five_hour, long_window)
 }
 
+fn parse_credit_balance(payload: &Value) -> Option<CreditBalance> {
+    let credits = &payload["credits"];
+    if credits["unlimited"].as_bool() == Some(true) {
+        return Some(CreditBalance::Unlimited);
+    }
+    let amount = match &credits["balance"] {
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.trim().to_owned(),
+        _ => return None,
+    };
+    amount
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .map(|_| CreditBalance::Amount(amount))
+}
+
 fn parse_window(value: &Value) -> Option<UsageWindow> {
     let used_percent = value
         .get("used_percent")
@@ -1130,6 +1182,7 @@ fn invalid_probe(message: &str) -> AccountProbe {
         plan_type: None,
         five_hour: None,
         long_window: None,
+        credit_balance: None,
         error: Some(message.into()),
     }
 }
@@ -1140,6 +1193,7 @@ fn unavailable_probe(message: String) -> AccountProbe {
         plan_type: None,
         five_hour: None,
         long_window: None,
+        credit_balance: None,
         error: Some(message),
     }
 }

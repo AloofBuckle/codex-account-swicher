@@ -86,6 +86,13 @@ impl UsageWindow {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub enum CreditBalance {
+    Amount(String),
+    Unlimited,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct AccountStatusSnapshot {
     pub checked_at: i64,
     pub valid: Option<bool>,
@@ -95,6 +102,8 @@ pub struct AccountStatusSnapshot {
     pub five_hour: Option<UsageWindow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub long_window: Option<UsageWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_balance: Option<CreditBalance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

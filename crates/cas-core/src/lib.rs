@@ -1,4 +1,5 @@
 mod auth;
+pub mod chat;
 mod error;
 mod fsutil;
 mod locale;
@@ -16,13 +17,14 @@ pub use locale::ui_is_chinese;
 pub use manager::Cas;
 pub use model::{
     AccountChoice, AccountRecord, AccountStatus, AccountStatusSnapshot, AccountTestResult,
-    AuthIdentity, BrowserLogin, CurrentAccount, DeviceLogin, ProcessInfo, Registry,
+    AuthIdentity, BrowserLogin, CreditBalance, CurrentAccount, DeviceLogin, ProcessInfo, Registry,
     RemoveActiveResult, SwitchResult, UsageWindow,
 };
 pub use paths::CasPaths;
 pub use pricing::{
-    ModelPriceSummary, ModelRate, PRICING_AS_OF, PricingModeSummary, PricingSummary, ResponsePrice,
-    LongContextRate, ServiceTierRates, TierRate, TokenMultipliers, UnpricedGroup, rate_for_model, rate_for_model_in_mode,
+    LongContextRate, ModelPriceSummary, ModelRate, PRICING_AS_OF, PricingModeSummary,
+    PricingSummary, ResponsePrice, ServiceTierRates, TierRate, TokenMultipliers, UnpricedGroup,
+    rate_for_model, rate_for_model_in_mode,
 };
 pub use remote::initialize_http_client;
 pub use usage::{

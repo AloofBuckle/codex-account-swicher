@@ -20,6 +20,12 @@ uuid.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
 sys-locale.workspace = true
+eventsource-stream = "0.2.3"
+futures-util = { version = "0.3", features = ["sink"] }
+httpdate = "1"
+hyper-util = { version = "0.1", features = ["client-proxy"] }
+tokio = { version = "1", features = ["rt", "net", "time", "macros"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -1,0 +1,25 @@
+[package]
+name = "cachat"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cas-core = { path = "../cas-core" }
+cas-ui = { path = "../cas-ui" }
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+fs2.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+toml.workspace = true
+uuid.workspace = true
+unicode-width.workspace = true
+atomic-write-file.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

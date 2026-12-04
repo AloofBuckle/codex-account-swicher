@@ -101,6 +101,44 @@ impl Cas {
         Ok(self.load_registry_reconciled()?.accounts)
     }
 
+    pub(crate) fn chat_credentials(
+        &self,
+        id: &str,
+        rejected_token: Option<&str>,
+    ) -> Result<crate::remote::Credentials> {
+        let _lock = self.lock()?;
+        let registry = self.load_registry()?;
+        let account = resolve_id_exact(&registry, id)?;
+        let stored = std::fs::read(self.paths.account_auth_path(id)).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                CasError::SavedAuthMissing(id.into())
+            } else {
+                error.into()
+            }
+        })?;
+        let identity = validate_auth(&stored)?;
+        if account.identity().has_stable_field()
+            && identity.has_stable_field()
+            && !identities_match(&account.identity(), &identity)
+        {
+            return Err(CasError::Verification(
+                "saved auth belongs to a different account".into(),
+            ));
+        }
+        let active = self.read_stable_active_auth().ok().filter(|bytes| {
+            validate_auth(bytes).is_ok_and(|active| identities_match(&identity, &active))
+        });
+        let bytes = match active.as_deref() {
+            Some(active) => choose_newer_auth(stored, active),
+            None => stored,
+        };
+        let (credentials, rotated) = crate::remote::chat_login(&bytes, rejected_token)?;
+        if let Some(rotated) = rotated {
+            self.persist_rotated_auth(account, &bytes, &rotated, active.is_some())?;
+        }
+        Ok(credentials)
+    }
+
     pub fn account_choices(&self) -> Result<Vec<AccountChoice>> {
         let _lock = self.lock()?;
         let registry = self.load_registry_reconciled()?;
@@ -1103,6 +1141,7 @@ impl Cas {
                 plan_type: None,
                 five_hour: None,
                 long_window: None,
+                credit_balance: None,
                 error: Some(format!(
                     "saved credential file is missing: {}",
                     saved_path.display()
@@ -1125,6 +1164,7 @@ impl Cas {
                     plan_type: None,
                     five_hour: None,
                     long_window: None,
+                    credit_balance: None,
                     error: Some(error.to_string()),
                 });
             }
@@ -1139,6 +1179,7 @@ impl Cas {
                 plan_type: None,
                 five_hour: None,
                 long_window: None,
+                credit_balance: None,
                 error: Some("saved credential belongs to a different account".into()),
             });
         }
@@ -1156,6 +1197,7 @@ impl Cas {
                     plan_type: None,
                     five_hour: None,
                     long_window: None,
+                    credit_balance: None,
                     error: Some(error.to_string()),
                 });
             }
@@ -1167,6 +1209,7 @@ impl Cas {
             plan_type: probe.plan_type,
             five_hour: probe.five_hour,
             long_window: probe.long_window,
+            credit_balance: probe.credit_balance,
             error: probe.error,
         })
     }
@@ -1549,6 +1592,7 @@ mod tests {
                             plan_type: None,
                             five_hour: None,
                             long_window: None,
+                            credit_balance: None,
                             error: Some("usage endpoint failed after OAuth rotation".into()),
                         })
                     },
@@ -1613,6 +1657,7 @@ mod tests {
                     plan_type: None,
                     five_hour: None,
                     long_window: None,
+                    credit_balance: None,
                     error: None,
                 })
             })

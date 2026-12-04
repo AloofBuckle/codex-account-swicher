@@ -1,0 +1,11 @@
+[package]
+name = "cas-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cas-core = { path = "../cas-core" }
+chrono.workspace = true
+crossterm.workspace = true
+unicode-width.workspace = true

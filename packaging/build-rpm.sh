@@ -12,12 +12,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Publish to the existing DNF repository after every successful RPM build.
-# CAS_PUBLISH_REPO=0           Build the RPM without publishing it.
+# Build both RPMs locally.
+# CAS_PUBLISH_REPO=1           Publish both RPMs to an unsigned repository.
 # CAS_RPM_REPO_DIR=/some/path  Override the default DNF repository directory.
 # CAS_ALLOW_RPM_REPLACE=1      Explicitly allow replacing a published RPM with
 #                              different contents but the same filename/NEVRA.
-publish_repo=${CAS_PUBLISH_REPO:-1}
+publish_repo=${CAS_PUBLISH_REPO:-0}
 rpm_repo_dir=${CAS_RPM_REPO_DIR:-/files/archive/cas}
 allow_replace=${CAS_ALLOW_RPM_REPLACE:-0}
 case "$publish_repo:$allow_replace" in
@@ -34,6 +34,10 @@ if [[ "$publish_repo" == 1 ]]; then
         printf 'Set CAS_RPM_REPO_DIR or use CAS_PUBLISH_REPO=0 for a local-only build.\n' >&2
         exit 1
     fi
+    if [[ -f "$rpm_repo_dir/repodata/repomd.xml.asc" ]]; then
+        printf 'This repository requires a signed publication. Build locally and use its signing workflow.\n' >&2
+        exit 1
+    fi
     command -v createrepo_c >/dev/null || {
         printf 'createrepo_c is required to publish a DNF repository\n' >&2
         exit 1
@@ -46,10 +50,11 @@ fi
 
 cd "$repo_root"
 build_target=${CAS_BUILD_TARGET:-x86_64-unknown-linux-musl}
-cargo build --release -p cas-cli --target "$build_target"
+cargo build --locked --release -p cas-cli -p cachat --target "$build_target"
 
 mkdir -p "$topdir"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
 install -m0755 "target/$build_target/release/cas" "$topdir/SOURCES/cas"
+install -m0755 "target/$build_target/release/cachat" "$topdir/SOURCES/cachat"
 install -m0644 LICENSE "$topdir/SOURCES/LICENSE"
 install -m0644 packaging/cas.spec "$topdir/SPECS/cas.spec"
 
@@ -58,17 +63,20 @@ rpmbuild -bb \
     "$topdir/SPECS/cas.spec"
 
 mkdir -p target/rpm
-mapfile -d '' -t packages < <(find "$topdir/RPMS" -type f -name 'cas-*.rpm' -print0)
-if [[ "${#packages[@]}" -ne 1 ]]; then
-    printf 'Expected exactly one built CAS RPM; found %s\n' "${#packages[@]}" >&2
-    exit 1
-fi
-rpm_name=$(basename -- "${packages[0]}")
-rpm_output="target/rpm/$rpm_name"
-install -m0644 -- "${packages[0]}" "$rpm_output"
-rpm -K --nosignature "$rpm_output"
+rpm_outputs=()
+for package in cas cachat; do
+    mapfile -d '' -t packages < <(find "$topdir/RPMS" -type f -name "$package-*.rpm" -print0)
+    if [[ "${#packages[@]}" -ne 1 ]]; then
+        printf 'Expected exactly one %s RPM; found %s\n' "$package" "${#packages[@]}" >&2
+        exit 1
+    fi
+    rpm_output="target/rpm/$(basename -- "${packages[0]}")"
+    install -m0644 -- "${packages[0]}" "$rpm_output"
+    rpm -K --nosignature "$rpm_output"
+    rpm_outputs+=("$rpm_output")
+done
 printf 'RPM output:\n'
-printf '  %s\n' "$rpm_output"
+printf '  %s\n' "${rpm_outputs[@]}"
 
 if [[ "$publish_repo" == 1 ]]; then
     # Lock the entire copy-and-index operation. Keep old versioned RPMs so
@@ -85,41 +93,59 @@ if [[ "$publish_repo" == 1 ]]; then
     exec {repo_lock_fd}>>"$lock_file"
     umask "$previous_umask"
     flock -x "$repo_lock_fd"
+    if [[ -f "$rpm_repo_dir/repodata/repomd.xml.asc" ]]; then
+        printf 'Repository metadata is now signed; use its signing workflow.\n' >&2
+        exit 1
+    fi
 
-    published_rpm="$rpm_repo_dir/$rpm_name"
-    if [[ -e "$published_rpm" && ! -f "$published_rpm" ]]; then
-        printf 'Refusing to replace a non-regular RPM target: %s\n' "$published_rpm" >&2
-        exit 1
-    fi
-    if [[ -L "$published_rpm" ]]; then
-        printf 'Refusing to replace a symlinked RPM target: %s\n' "$published_rpm" >&2
-        exit 1
-    fi
-    if [[ -f "$published_rpm" ]] && ! cmp -s -- "$rpm_output" "$published_rpm"; then
-        if [[ "$allow_replace" != 1 ]]; then
-            printf 'Different RPM already published under the same filename: %s\n' "$published_rpm" >&2
-            printf 'Bump the RPM version/release; or set CAS_ALLOW_RPM_REPLACE=1 to explicitly overwrite.\n' >&2
+    for rpm_output in "${rpm_outputs[@]}"; do
+        rpm_name=$(basename -- "$rpm_output")
+        published_rpm="$rpm_repo_dir/$rpm_name"
+        if [[ -e "$published_rpm" && ! -f "$published_rpm" ]]; then
+            printf 'Refusing to replace a non-regular RPM target: %s\n' "$published_rpm" >&2
             exit 1
         fi
-        printf 'Warning: replacing an existing RPM with the same version; clients may have cached it.\n' >&2
-    fi
-
-    if [[ ! -f "$published_rpm" ]] || ! cmp -s -- "$rpm_output" "$published_rpm"; then
-        # Stage the payload on the same filesystem and rename it atomically.
-        staged_rpm=$(mktemp "$rpm_repo_dir/.cas-rpm-XXXXXXXX")
-        install -m0644 -- "$rpm_output" "$staged_rpm"
-        cmp -s -- "$rpm_output" "$staged_rpm" || {
-            printf 'Staged RPM contents differ from the build artifact\n' >&2
+        if [[ -L "$published_rpm" ]]; then
+            printf 'Refusing to replace a symlinked RPM target: %s\n' "$published_rpm" >&2
             exit 1
-        }
-        mv -f -- "$staged_rpm" "$published_rpm"
-        staged_rpm=
-    fi
+        fi
+        if [[ -f "$published_rpm" ]] && ! cmp -s -- "$rpm_output" "$published_rpm"; then
+            if [[ "$allow_replace" != 1 ]]; then
+                printf 'Different RPM already published under the same filename: %s\n' "$published_rpm" >&2
+                printf 'Bump the RPM version/release; or set CAS_ALLOW_RPM_REPLACE=1 to explicitly overwrite.\n' >&2
+                exit 1
+            fi
+            printf 'Warning: replacing an existing RPM with the same version; clients may have cached it.\n' >&2
+        fi
+    done
+
+    for rpm_output in "${rpm_outputs[@]}"; do
+        published_rpm="$rpm_repo_dir/$(basename -- "$rpm_output")"
+        if [[ ! -f "$published_rpm" ]] || ! cmp -s -- "$rpm_output" "$published_rpm"; then
+            # Stage the payload on the same filesystem and rename it atomically.
+            staged_rpm=$(mktemp "$rpm_repo_dir/.cas-rpm-XXXXXXXX")
+            install -m0644 -- "$rpm_output" "$staged_rpm"
+            cmp -s -- "$rpm_output" "$staged_rpm" || {
+                printf 'Staged RPM contents differ from the build artifact\n' >&2
+                exit 1
+            }
+            mv -f -- "$staged_rpm" "$published_rpm"
+            staged_rpm=
+        fi
+    done
 
     createrepo_c --update --workers 2 "$rpm_repo_dir"
-    if [[ ! -s "$rpm_repo_dir/repodata/repomd.xml" ]] || ! cmp -s -- "$rpm_output" "$published_rpm"; then
-        printf 'DNF repository publication verification failed\n' >&2
+    if [[ ! -s "$rpm_repo_dir/repodata/repomd.xml" ]]; then
+        printf 'DNF repository index verification failed\n' >&2
         exit 1
     fi
-    printf 'DNF repository updated:\n  %s\n  %s\n' "$published_rpm" "$rpm_repo_dir/repodata/repomd.xml"
+    for rpm_output in "${rpm_outputs[@]}"; do
+        published_rpm="$rpm_repo_dir/$(basename -- "$rpm_output")"
+        if ! cmp -s -- "$rpm_output" "$published_rpm"; then
+            printf 'DNF repository publication verification failed: %s\n' "$published_rpm" >&2
+            exit 1
+        fi
+        printf 'Published %s\n' "$published_rpm"
+    done
+    printf 'DNF repository updated: %s\n' "$rpm_repo_dir/repodata/repomd.xml"
 fi

@@ -10,12 +10,12 @@ path = "src/main.rs"
 
 [dependencies]
 cas-core = { path = "../cas-core" }
+cas-ui = { path = "../cas-ui" }
 chrono.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 serde_json.workspace = true
 webbrowser.workspace = true
-unicode-width.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true

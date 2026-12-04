@@ -73,6 +73,14 @@ impl CasPaths {
         &self.app_home
     }
 
+    pub fn chat_home(&self) -> Result<PathBuf> {
+        self.ensure()?;
+        let path = self.app_home.join("chat");
+        ensure_private_dir(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+        Ok(path)
+    }
+
     fn validate_layout(&self) -> Result<()> {
         if self.app_home.as_os_str().is_empty() || self.app_home.parent().is_none() {
             return Err(CasError::Verification(
