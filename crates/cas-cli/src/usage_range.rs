@@ -24,6 +24,24 @@ use std::io::{self, IsTerminal, Write};
 const PRESETS: [&str; 6] = ["1d", "24h", "3d", "7d", "1m", "all"];
 const DATE_FIELDS: [&str; 5] = ["yyyy", "mm", "dd", "hh", "mm"];
 
+/// A non-interactive spelling for one of the entries in the range selector.
+///
+/// The command line keeps accepting a path as its first positional argument,
+/// so these values are deliberately kept separate from `UsageTimeRange` and
+/// resolved only after argument parsing.  This lets `cas usage all` (and the
+/// equivalent `--all` option) enter the all-time view without opening the
+/// secondary selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UsageRangePreset {
+    OneDay,
+    TwentyFourHours,
+    ThreeDays,
+    SevenDays,
+    OneMonth,
+    All,
+    Custom,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UsageRangeChoice {
     All,
@@ -352,7 +370,7 @@ fn date_labels(editor: &DateEditor, now: DateTime<Local>, is_end: bool) -> Vec<S
     lines
 }
 
-fn preset_range(index: usize, now: DateTime<Local>) -> Result<UsageRangeChoice> {
+pub(crate) fn preset_range(index: usize, now: DateTime<Local>) -> Result<UsageRangeChoice> {
     let start = match index {
         0 => {
             // 1d means today since local midnight; 24h is a rolling window.
@@ -379,6 +397,35 @@ fn preset_range(index: usize, now: DateTime<Local>) -> Result<UsageRangeChoice> 
         start.to_utc(),
         now.to_utc(),
     )?))
+}
+
+impl UsageRangePreset {
+    pub(crate) fn from_argument(value: &str) -> Option<Self> {
+        Some(match value.to_ascii_lowercase().as_str() {
+            "1d" | "today" => Self::OneDay,
+            "24h" => Self::TwentyFourHours,
+            "3d" => Self::ThreeDays,
+            "7d" => Self::SevenDays,
+            "1m" | "1mo" | "month" => Self::OneMonth,
+            "all" | "all-time" | "all_time" => Self::All,
+            "custom" | "manual" => Self::Custom,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn resolve(self, now: DateTime<Local>) -> Result<Option<UsageRangeChoice>> {
+        match self {
+            Self::OneDay => preset_range(0, now).map(Some),
+            Self::TwentyFourHours => preset_range(1, now).map(Some),
+            Self::ThreeDays => preset_range(2, now).map(Some),
+            Self::SevenDays => preset_range(3, now).map(Some),
+            Self::OneMonth => preset_range(4, now).map(Some),
+            Self::All => Ok(Some(UsageRangeChoice::All)),
+            // Custom still needs the date editor and therefore intentionally
+            // falls through to the normal secondary selector.
+            Self::Custom => Ok(None),
+        }
+    }
 }
 
 #[cfg(test)]

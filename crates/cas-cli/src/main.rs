@@ -102,6 +102,21 @@ struct Cli {
     /// With no subcommand, keep this mode for usage selected from the CAS menu.
     #[arg(long, global = true)]
     detailed: bool,
+    /// Enter the login method selector directly instead of opening the main menu.
+    #[arg(long, conflicts_with_all = ["status", "switch", "remove", "usage"])]
+    login: bool,
+    /// Enter the status action directly instead of opening the main menu.
+    #[arg(long, conflicts_with_all = ["login", "switch", "remove", "usage"])]
+    status: bool,
+    /// Enter the account switcher directly instead of opening the main menu.
+    #[arg(long, conflicts_with_all = ["login", "status", "remove", "usage"])]
+    switch: bool,
+    /// Enter the account removal selector directly instead of opening the main menu.
+    #[arg(long, conflicts_with_all = ["login", "status", "switch", "usage"])]
+    remove: bool,
+    /// Enter the usage time-range selector directly instead of opening the main menu.
+    #[arg(long, conflicts_with_all = ["login", "status", "switch", "remove"])]
+    usage: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -147,6 +162,27 @@ enum Command {
         /// Print structured statistics, including per-response data, as JSON.
         #[arg(long)]
         json: bool,
+        /// Select today's local calendar day without opening the time-range selector.
+        #[arg(long = "1d", conflicts_with_all = ["twenty_four_hours", "three_days", "seven_days", "one_month", "all", "custom"])]
+        one_day: bool,
+        /// Select the previous rolling 24 hours without opening the time-range selector.
+        #[arg(long = "24h", conflicts_with_all = ["one_day", "three_days", "seven_days", "one_month", "all", "custom"])]
+        twenty_four_hours: bool,
+        /// Select the previous three days without opening the time-range selector.
+        #[arg(long = "3d", conflicts_with_all = ["one_day", "twenty_four_hours", "seven_days", "one_month", "all", "custom"])]
+        three_days: bool,
+        /// Select the previous seven days without opening the time-range selector.
+        #[arg(long = "7d", conflicts_with_all = ["one_day", "twenty_four_hours", "three_days", "one_month", "all", "custom"])]
+        seven_days: bool,
+        /// Select the previous calendar month without opening the time-range selector.
+        #[arg(long = "1m", conflicts_with_all = ["one_day", "twenty_four_hours", "three_days", "seven_days", "all", "custom"])]
+        one_month: bool,
+        /// Select all available usage without opening the time-range selector.
+        #[arg(long, conflicts_with_all = ["one_day", "twenty_four_hours", "three_days", "seven_days", "one_month", "custom"])]
+        all: bool,
+        /// Enter the manual date editor directly.
+        #[arg(long, conflicts_with_all = ["one_day", "twenty_four_hours", "three_days", "seven_days", "one_month", "all"])]
+        custom: bool,
     },
 }
 
@@ -168,6 +204,86 @@ enum MainAction {
     Help,
 }
 
+impl Cli {
+    fn direct_action(&self) -> Option<MainAction> {
+        [
+            (self.status, MainAction::Status),
+            (self.switch, MainAction::Switch),
+            (self.login, MainAction::Login),
+            (self.remove, MainAction::Remove),
+            (self.usage, MainAction::Usage),
+        ]
+        .into_iter()
+        .find_map(|(selected, action)| selected.then_some(action))
+    }
+}
+
+fn command_for_main_action(action: MainAction) -> Command {
+    match action {
+        MainAction::Status => Command::Status { account: None },
+        MainAction::TestRefresh => Command::TestRefresh,
+        MainAction::Switch => Command::Switch { account: None },
+        MainAction::Login => Command::Login { method: None },
+        MainAction::Input => Command::Input { path: None },
+        MainAction::Remove => Command::Remove { email: None },
+        MainAction::Usage => Command::Usage {
+            path: None,
+            json: false,
+            one_day: false,
+            twenty_four_hours: false,
+            three_days: false,
+            seven_days: false,
+            one_month: false,
+            all: false,
+            custom: false,
+        },
+        MainAction::Help => unreachable!("help is handled before command construction"),
+    }
+}
+
+fn normalize_usage_path_and_range<'a>(
+    path: Option<&'a std::path::Path>,
+    one_day: bool,
+    twenty_four_hours: bool,
+    three_days: bool,
+    seven_days: bool,
+    one_month: bool,
+    all: bool,
+    custom: bool,
+) -> (
+    Option<&'a std::path::Path>,
+    Option<usage_range::UsageRangePreset>,
+) {
+    let flag_range = one_day
+        .then_some(usage_range::UsageRangePreset::OneDay)
+        .or_else(|| twenty_four_hours.then_some(usage_range::UsageRangePreset::TwentyFourHours))
+        .or_else(|| three_days.then_some(usage_range::UsageRangePreset::ThreeDays))
+        .or_else(|| seven_days.then_some(usage_range::UsageRangePreset::SevenDays))
+        .or_else(|| one_month.then_some(usage_range::UsageRangePreset::OneMonth))
+        .or_else(|| all.then_some(usage_range::UsageRangePreset::All))
+        .or_else(|| custom.then_some(usage_range::UsageRangePreset::Custom));
+    if flag_range.is_some() {
+        return (path, flag_range);
+    }
+
+    // Preserve ordinary file and directory arguments. A bare preset word is
+    // treated as a direct range only when it does not name an existing path,
+    // so a real file called `all` remains usable.
+    let Some(path) = path else {
+        return (None, None);
+    };
+    let Some(text) = path.to_str() else {
+        return (Some(path), None);
+    };
+    if path.exists() {
+        return (Some(path), None);
+    }
+    match usage_range::UsageRangePreset::from_argument(text) {
+        Some(preset) => (None, Some(preset)),
+        None => (Some(path), None),
+    }
+}
+
 fn main() {
     if maybe_print_localized_help() {
         return;
@@ -176,6 +292,7 @@ fn main() {
     // Local JSONL usage must work even when HTTP client initialization is
     // unavailable. The existing network commands retain their startup check.
     if !matches!(cli.command, Some(Command::Usage { .. }))
+        && !cli.usage
         && let Err(error) = cas_core::initialize_http_client()
     {
         if zh() {
@@ -207,38 +324,64 @@ fn run(cli: Cli) -> cas_core::Result<()> {
         (false, false) | (true, false) => UsageDisplayMode::Summary,
         (true, true) => unreachable!("Clap prevents --summary with --detailed"),
     };
-    let command = match cli.command {
-        Some(command) => command,
-        None => {
+    let direct_action = cli.direct_action();
+    let command = match (cli.command, direct_action) {
+        (Some(command), None) => command,
+        (Some(_), Some(_)) => {
+            return Err(CasError::Verification(
+                "a direct-entry option cannot be combined with a subcommand".into(),
+            ));
+        }
+        (None, Some(action)) => command_for_main_action(action),
+        (None, None) => {
             let Some(action) = select_main_action()? else {
                 return Ok(());
             };
-            match action {
-                MainAction::Status => Command::Status { account: None },
-                MainAction::TestRefresh => Command::TestRefresh,
-                MainAction::Switch => Command::Switch { account: None },
-                MainAction::Login => Command::Login { method: None },
-                MainAction::Input => Command::Input { path: None },
-                MainAction::Remove => Command::Remove { email: None },
-                MainAction::Usage => Command::Usage {
-                    path: None,
-                    json: false,
-                },
-                MainAction::Help => {
-                    print_ui_help(None);
-                    return Ok(());
-                }
+            if action == MainAction::Help {
+                print_ui_help(None);
+                return Ok(());
             }
+            command_for_main_action(action)
         }
     };
 
     // Usage is intentionally self-contained and read-only: do not require an
     // auth.json, create CAS state directories, or contact the Codex service.
-    if let Command::Usage { path, json } = &command {
+    if let Command::Usage {
+        path,
+        json,
+        one_day,
+        twenty_four_hours,
+        three_days,
+        seven_days,
+        one_month,
+        all,
+        custom,
+    } = &command
+    {
         let paths = CasPaths::discover()?;
+        let (path, direct_range) = normalize_usage_path_and_range(
+            path.as_deref(),
+            *one_day,
+            *twenty_four_hours,
+            *three_days,
+            *seven_days,
+            *one_month,
+            *all,
+            *custom,
+        );
         // Scripts and --json retain the previous noninteractive all-time
         // behavior. On a terminal the selection UI runs before scanning.
-        let time_range = if !*json && io::stdin().is_terminal() && io::stdout().is_terminal() {
+        let time_range = if let Some(choice) = direct_range {
+            match choice.resolve(Local::now())? {
+                Some(usage_range::UsageRangeChoice::Bounded(range)) => Some(range),
+                Some(usage_range::UsageRangeChoice::All) => None,
+                None => usage_range::choose_usage_range()?.and_then(|choice| match choice {
+                    usage_range::UsageRangeChoice::Bounded(range) => Some(range),
+                    usage_range::UsageRangeChoice::All => None,
+                }),
+            }
+        } else if !*json && io::stdin().is_terminal() && io::stdout().is_terminal() {
             match usage_range::choose_usage_range()? {
                 Some(usage_range::UsageRangeChoice::Bounded(range)) => Some(range),
                 Some(usage_range::UsageRangeChoice::All) => None,
@@ -247,7 +390,7 @@ fn run(cli: Cli) -> cas_core::Result<()> {
         } else {
             None
         };
-        let report = scan_codex_usage_in_range(&paths, path.as_deref(), time_range)?;
+        let report = scan_codex_usage_in_range(&paths, path, time_range)?;
         if *json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
@@ -1293,7 +1436,19 @@ fn maybe_print_localized_help() -> bool {
         let target = args
             .iter()
             .skip(1)
-            .find(|arg| !matches!(arg.as_str(), "-h" | "--help" | "--summary" | "--detailed"))
+            .find(|arg| {
+                !matches!(
+                    arg.as_str(),
+                    "-h" | "--help"
+                        | "--summary"
+                        | "--detailed"
+                        | "--login"
+                        | "--status"
+                        | "--switch"
+                        | "--remove"
+                        | "--usage"
+                )
+            })
             .map(String::as_str);
         if target.is_some_and(|name| !is_known_help_target(name)) {
             return false;
@@ -1876,7 +2031,7 @@ mod tests {
             let cli =
                 Cli::try_parse_from(["cas", command, "--json", "/tmp/rollout.jsonl"]).unwrap();
             match cli.command {
-                Some(Command::Usage { path, json }) => {
+                Some(Command::Usage { path, json, .. }) => {
                     assert_eq!(path.unwrap(), std::path::Path::new("/tmp/rollout.jsonl"));
                     assert!(json);
                 }
