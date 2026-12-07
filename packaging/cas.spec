@@ -2,7 +2,7 @@
 
 Name:           cas
 Version:        0.1.44
-Release:        1
+Release:        2
 Summary:        ChatGPT account switcher for Codex
 License:        Unlicense
 Source0:        cas
